@@ -1,0 +1,9 @@
+{
+  "baseBranch": "main",
+  "gates": [
+    { "name": "lint", "command": ".venv\\Scripts\\python.exe -m ruff check ." },
+    { "name": "format", "command": ".venv\\Scripts\\python.exe -m ruff format --check ." },
+    { "name": "types", "command": ".venv\\Scripts\\python.exe -m mypy" },
+    { "name": "tests", "command": ".venv\\Scripts\\python.exe -m pytest -n 4 -m \"not live\"" }
+  ]
+}
