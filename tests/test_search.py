@@ -1,0 +1,172 @@
+import pytest
+from typer.testing import CliRunner
+
+from conftest import FakeEmbedder
+from repointel import cli, index
+from repointel.embedding import LocalEmbedder
+from repointel.index import Index, words
+from repointel.search import search
+
+
+def names(hits):
+    return [hit.chunk.name for hit in hits]
+
+
+def test_F002_AC1_second_run_does_no_work(write, monkeypatch):
+    root = write({"a.py": "def a(): pass\n", "b.py": "def b(): pass\n"})
+    embedder = FakeEmbedder()
+    with Index(root) as idx:
+        first = idx.update(embedder)
+        assert (first.changed, first.removed, first.embedded) == (2, 0, 2)
+        monkeypatch.setattr(index, "chunk_file", lambda *_: pytest.fail("parsed again"))
+        second = idx.update(embedder)
+        assert (second.changed, second.removed, second.embedded) == (0, 0, 0)
+    assert len(embedder.embedded) == 2
+
+
+def test_F002_AC1_only_changes_are_processed_and_deletions_vanish(write):
+    root = write({"a.py": "def alpha(): pass\n", "b.py": "def beta(): pass\n", "c.py": "x = 1\n"})
+    embedder = FakeEmbedder()
+    with Index(root) as idx:
+        idx.update(embedder)
+        write({"a.py": "def gamma(): pass\n"})
+        (root / "b.py").unlink()
+        update = idx.update(embedder)
+        assert (update.changed, update.removed, update.embedded) == (1, 1, 1)
+        found = names(search(idx, "alpha beta gamma", embedder))
+        assert "gamma" in found
+        assert not {"alpha", "beta"} & set(found)
+        assert names(search(idx, "alpha beta")) == []
+
+
+def test_F002_AC2_words_split_identifiers():
+    assert words("getCartTotal") == ["getcarttotal", "get", "cart", "total"]
+    assert words("cart_total") == ["cart_total", "cart", "total"]
+    assert words("HTTPServer2") == ["httpserver2", "http", "server", "2"]
+    assert words("größe") == ["größe"]
+
+
+def test_F002_AC2_partial_and_exact_identifiers(write):
+    root = write(
+        {
+            "a.js": "function getCartTotal() { return 1; }\n",
+            "b.py": "def cart_total():\n    return 1\n",
+            "c.py": "def caller():\n    return cart_total() + cart_total() + cart_total()\n",
+            "d.py": "def unrelated():\n    return 0\n",
+        }
+    )
+    with Index(root) as idx:
+        idx.update()
+        found = names(search(idx, "cart total"))
+        assert {"getCartTotal", "cart_total"} <= set(found)
+        assert "unrelated" not in found
+        assert names(search(idx, "cart_total"))[0] == "cart_total"
+        assert names(search(idx, "getCartTotal"))[0] == "getCartTotal"
+
+
+def test_F002_AC3_both_rankings_contribute(write):
+    filler = {f"f{i:02}.py": f"def other{i}(): pass\n" for i in range(20)}
+    root = write(
+        filler
+        | {
+            "b.py": "def signin():\n    pass  # meaning\n",
+            "c.py": "def session():\n    pass  # meaning login\n",
+            "z.py": "def login():\n    pass\n",
+        }
+    )
+    embedder = FakeEmbedder({"meaning": 1, "login query": 1})
+    with Index(root) as idx:
+        idx.update(embedder)
+        hits = search(idx, "login query", embedder)
+        keyword_only = names(search(idx, "login query"))
+    by_name = {hit.chunk.name: hit for hit in hits}
+    assert keyword_only[0] == "login"  # best by keyword, far away by meaning
+    assert by_name["signin"].keyword_rank is None  # found by meaning alone
+    assert "login" in by_name
+    assert hits[0].chunk.name == "session"  # good at both
+
+
+@pytest.mark.parametrize(
+    "query", ['"', "a AND OR NOT", 'x" OR "y', "name:*", "NEAR(", "()", "", "🙂"]
+)
+def test_F002_AC4_any_query_is_safe(write, query):
+    root = write({"a.py": "def f(): pass\n"})
+    embedder = FakeEmbedder()
+    with Index(root) as idx:
+        idx.update(embedder)
+        search(idx, query, embedder)
+        search(idx, query)
+
+
+def test_F002_AC4_no_matches_is_reported(write):
+    root = write({"a.py": "def f(): pass\n"})
+    result = CliRunner().invoke(cli.app, ["search", str(root), "zebra", "--no-vectors"])
+    assert result.exit_code == 0
+    assert "No matches" in result.output
+
+
+def test_F002_AC5_interrupted_embedding_resumes(write, monkeypatch):
+    monkeypatch.setattr(index, "EMBED_BATCH", 2)
+    root = write({f"f{i}.py": f"def f{i}(): pass\n" for i in range(6)})
+    embedder = FakeEmbedder()
+    embedder.fail_after = 4
+    with Index(root) as idx, pytest.raises(KeyboardInterrupt):
+        idx.update(embedder)
+    embedder.fail_after = None
+    with Index(root) as idx:
+        assert idx.update(embedder).embedded == 2
+    assert len(embedder.embedded) == len(set(embedder.embedded)) == 6
+
+
+def test_F002_AC5_new_model_re_embeds_everything(write):
+    root = write({"a.py": "def a(): pass\n", "b.py": "def b(): pass\n"})
+    with Index(root) as idx:
+        idx.update(FakeEmbedder(name="one"))
+        update = idx.update(FakeEmbedder(name="two"))
+        assert (update.changed, update.embedded) == (0, 2)
+
+
+def test_old_schema_is_rebuilt(write, monkeypatch):
+    root = write({"a.py": "def a(): pass\n"})
+    with Index(root) as idx:
+        idx.update()
+    monkeypatch.setattr(index, "SCHEMA_VERSION", "next")
+    with Index(root) as idx:
+        assert idx.update().changed == 1
+
+
+def test_F002_AC6_no_vectors_never_loads_the_model(write, monkeypatch):
+    monkeypatch.setattr(cli, "LocalEmbedder", lambda: pytest.fail("model loaded"))
+    root = write({"a.py": "def cart_total(): pass\n"})
+    run = CliRunner().invoke
+    assert run(cli.app, ["index", str(root), "--no-vectors"]).exit_code == 0
+    result = run(cli.app, ["search", str(root), "cart", "--no-vectors"])
+    assert result.exit_code == 0
+    assert "a.py:1-1 function cart_total" in result.stdout
+
+
+def test_F002_AC7_repository_is_left_untouched(write, monkeypatch, isolated_home):
+    monkeypatch.setattr(cli, "LocalEmbedder", FakeEmbedder)
+    root = write({"a.py": "def a(): pass\n"})
+    result = CliRunner().invoke(cli.app, ["index", str(root)])
+    assert result.exit_code == 0, result.output
+    assert [p.name for p in root.rglob("*")] == ["a.py"]
+    assert list((isolated_home / "indexes").glob("*.db"))
+
+
+@pytest.mark.live
+def test_F002_AC8_real_model_finds_code_by_meaning(write, monkeypatch):
+    monkeypatch.delenv("REPOINTEL_HOME")  # reuse the downloaded model
+    embedder = LocalEmbedder()
+    root = write(
+        {
+            "auth.py": "def verify_password(user, attempt):\n    return hash(attempt) == user.digest\n",
+            "tax.py": "def add_vat(price):\n    return price * 1.2\n",
+            "mail.py": "def send_newsletter(people):\n    for p in people:\n        smtp.send(p)\n",
+        }
+    )
+    with Index(root, root.parent / "index.db") as idx:
+        idx.update(embedder)
+        query = "check login credentials"
+        assert search(idx, query) == []
+        assert names(search(idx, query, embedder))[0] == "verify_password"
