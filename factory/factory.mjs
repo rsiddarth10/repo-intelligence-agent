@@ -23,6 +23,7 @@ function git(args, { allowFail = false } = {}) {
 }
 
 const config = () => JSON.parse(read(join(ROOT, 'factory', 'config.json')));
+const withTrailer = (message) => (config().commitTrailer ? `${message}\n\n${config().commitTrailer}` : message);
 const currentBranch = () => git(['symbolic-ref', '--short', 'HEAD'], { allowFail: true }).out;
 const branchExists = (b) => git(['show-ref', '--verify', '--quiet', `refs/heads/${b}`], { allowFail: true }).ok;
 
@@ -60,7 +61,7 @@ const spec = (f) => read(join(f.path, 'spec.md'));
 function commitFolder(f, message) {
   const path = `features/${f.dir}`;
   git(['add', '--', path]);
-  if (!git(['diff', '--cached', '--quiet', '--', path], { allowFail: true }).ok) git(['commit', '-m', message, '--', path]);
+  if (!git(['diff', '--cached', '--quiet', '--', path], { allowFail: true }).ok) git(['commit', '-m', withTrailer(message), '--', path]);
 }
 
 function criteria(f) {
@@ -201,7 +202,7 @@ const commands = {
     if (!git(['diff', '--quiet'], { allowFail: true }).ok) undo('A gate modified tracked files.');
     saveState(f, { ...loadState(f), status: 'shipped', shippedAt: new Date().toISOString() });
     git(['add', '--', `features/${f.dir}`]);
-    git(['commit', '-m', `${f.id}: ${s.title}`]);
+    git(['commit', '-m', withTrailer(`${f.id}: ${s.title}`)]);
     console.log(`\nShipped ${f.id} to ${base} (local only, nothing pushed).`);
   },
 
