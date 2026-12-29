@@ -145,6 +145,18 @@ def test_F002_AC6_no_vectors_never_loads_the_model(write, monkeypatch):
     assert "a.py:1-1 function cart_total" in result.stdout
 
 
+def test_F002_AC6_unavailable_model_suggests_no_vectors(write, monkeypatch):
+    import fastembed
+
+    def offline(*_args, **_kwargs):
+        raise ConnectionError("offline")
+
+    monkeypatch.setattr(fastembed, "TextEmbedding", offline)
+    result = CliRunner().invoke(cli.app, ["search", str(write({"a.py": "x = 1\n"})), "x"])
+    assert result.exit_code == 1
+    assert "--no-vectors" in result.stderr
+
+
 def test_F002_AC7_repository_is_left_untouched(write, monkeypatch, isolated_home):
     monkeypatch.setattr(cli, "LocalEmbedder", FakeEmbedder)
     root = write({"a.py": "def a(): pass\n"})

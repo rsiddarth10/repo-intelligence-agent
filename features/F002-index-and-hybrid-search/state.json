@@ -1,5 +1,10 @@
 {
   "title": "Index and hybrid search",
   "status": "building",
-  "approvedSpec": "c2b0cfe6dd674a3e"
+  "approvedSpec": "c2b0cfe6dd674a3e",
+  "check": {
+    "passed": true,
+    "fingerprint": "c3f62ae375b3996e",
+    "at": "2026-12-29T20:28:39.480Z"
+  }
 }

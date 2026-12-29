@@ -11,7 +11,7 @@ import typer
 from repointel import __version__
 from repointel.chunking import chunk_file
 from repointel.discover import DiscoveryError, source_files
-from repointel.embedding import Embedder, LocalEmbedder
+from repointel.embedding import Embedder, LocalEmbedder, ModelUnavailable
 from repointel.index import Index, IndexUpdate
 from repointel.search import search as run_search
 
@@ -73,7 +73,13 @@ def _open_index(
 ) -> Iterator[tuple[Index, Embedder | None, IndexUpdate]]:
     """An index that matches the files on disk."""
     root = _repo_root(path)
-    embedder = None if no_vectors else LocalEmbedder()
+    try:
+        embedder = None if no_vectors else LocalEmbedder()
+    except ModelUnavailable as error:
+        raise _fail(
+            "The embedding model could not be loaded. It is downloaded on first use, so check your"
+            f" connection, or use --no-vectors for keyword search only. ({error})"
+        ) from error
     with Index(root) as index:
         try:
             update = index.update(embedder, _progress)

@@ -10,6 +10,10 @@ import numpy.typing as npt
 Vectors = npt.NDArray[np.float32]
 
 
+class ModelUnavailable(Exception):
+    """The embedding model can't be loaded, usually because it can't be downloaded."""
+
+
 class Embedder(Protocol):
     """Vectors are rows of unit length."""
 
@@ -38,7 +42,10 @@ class LocalEmbedder:
     def __init__(self) -> None:
         from fastembed import TextEmbedding  # slow import, only needed here
 
-        self._model = TextEmbedding(self.name, cache_dir=str(cache_home() / "models"))
+        try:
+            self._model = TextEmbedding(self.name, cache_dir=str(cache_home() / "models"))
+        except Exception as error:  # the library raises many types for network and disk problems
+            raise ModelUnavailable(str(error)) from error
 
     def embed_documents(self, texts: list[str]) -> Vectors:
         return unit_rows(np.array(list(self._model.embed(texts, batch_size=16)), dtype=np.float32))
