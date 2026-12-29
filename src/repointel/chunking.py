@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from repointel.parsing import Symbol, language_of, parse, symbols_in
+from repointel.parsing import Symbol, iter_definitions, language_of, parse
 
 MAX_LINES = 120
 # A class up to this size is more useful whole than cut into its methods.
@@ -70,7 +70,8 @@ def _split_point(symbols: list[Symbol], first: int, last: int) -> int:
 def chunk_file(path: str, source: bytes) -> ParsedFile:
     lines = split_lines(source)
     language = language_of(path)
-    symbols = symbols_in(parse(language, source), source) if language else []
+    definitions = iter_definitions(parse(language, source), source) if language else ()
+    symbols = [symbol for _, symbol in definitions]
     owners = _owners(symbols, len(lines))
     chunks: list[Chunk] = []
 

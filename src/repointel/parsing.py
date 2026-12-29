@@ -50,12 +50,13 @@ VALUE_KINDS = {
 }  # fmt: skip
 ASSIGNMENTS = {
     "variable_declarator", "public_field_definition", "field_definition", "assignment_expression",
+    "pair",
 }  # fmt: skip
 _NAME_PATH = re.compile(r"#?[\w$]+(\.[\w$]+)*")
 # Nodes that wrap a definition and belong to it: decorators, `export`, `const x = ...`.
 WRAPPERS = {
     "decorated_definition", "export_statement", "lexical_declaration", "variable_declaration",
-    "type_declaration", "expression_statement",
+    "type_declaration", "expression_statement", "ambient_declaration",
 }  # fmt: skip
 
 
@@ -88,7 +89,7 @@ def node_text(node: Node | None) -> str:
     return (node.text or b"").decode("utf-8", "replace") if node else ""
 
 
-def _definition(node: Node) -> tuple[str, str] | None:
+def _definition(node: Node, parent: Node | None) -> tuple[str, str] | None:
     """(name, kind) if the node defines a symbol."""
     name = node_text(node.child_by_field_name("name"))
     if node.type in FUNCTION_NODES:
@@ -101,17 +102,20 @@ def _definition(node: Node) -> tuple[str, str] | None:
         value = node.child_by_field_name("value")
         name = name or node_text(node.child_by_field_name("property"))
         return _named_value(name, value)
+    if node.type == "pair":
+        key = node_text(node.child_by_field_name("key")).strip("\"'")
+        return _named_value(key, node.child_by_field_name("value")) if "." not in key else None
     if node.type == "assignment_expression":
         value = node.child_by_field_name("right")
         own = node_text(value.child_by_field_name("name")) if value else ""
         target = _assigned_name(node_text(node.child_by_field_name("left")))
         return _named_value(own if own and target == "module.exports" else target, value)
-    if node.type in VALUE_KINDS and node.parent is not None:
-        # A class or function expression that isn't assigned to anything.
-        if node.parent.type == "export_statement":
+    if node.type in VALUE_KINDS and parent is not None:
+        # An expression that isn't assigned to anything, such as a named callback.
+        if parent.type == "export_statement":
             return name or "default", VALUE_KINDS[node.type]
-        if node.type == "class" and name and node.parent.type not in ASSIGNMENTS:
-            return name, "class"
+        if name and parent.type not in ASSIGNMENTS:
+            return name, VALUE_KINDS[node.type]
     return None
 
 
@@ -142,36 +146,51 @@ def _go_receiver(node: Node) -> str:
     return ""
 
 
-def _outer(node: Node) -> Node:
-    """Widen a definition to the wrapper that only exists for it."""
-    while node.parent is not None and node.parent.type in WRAPPERS:
-        parent = node.parent
-        definitions = [c for c in parent.named_children if c.type in {node.type}]
-        if len(definitions) != 1:
+def _outer(node: Node, ancestors: tuple[Node, ...]) -> Node:
+    """Widen a definition to the wrappers that only exist for it, nearest first."""
+    for parent in ancestors:
+        if sum(child.type == node.type for child in parent.named_children) != 1:
             break
         node = parent
     return node
 
 
 def _leading_blocks(root: Node, source: bytes) -> dict[tuple[int, int], int]:
-    """Comments and decorators that start their line: (last row, column) -> first row."""
-    lines = source.split(b"\n")
-    blocks = {}
+    """Comments and decorators alone on their lines: (last row, column) -> first row."""
+    found = []
     stack = [root]
     while stack:
         node = stack.pop()
         if "comment" in node.type or node.type == "decorator":
-            start = node.start_point
-            if not lines[start.row][: start.column].strip():
-                blocks[_last_row(node), start.column] = start.row
-        stack.extend(node.named_children)
+            found.append(node)
+        else:
+            stack.extend(node.named_children)
+    found.sort(key=lambda node: node.start_byte)
+    lines = source.split(b"\n")
+    blocks = {}
+    i = 0
+    while i < len(found):
+        first = last = found[i]
+        i += 1
+        # `@A() @B()` on one line counts as one block.
+        while i < len(found) and found[i].start_point.row == _last_row(last):
+            if source[last.end_byte : found[i].start_byte].strip():
+                break
+            last = found[i]
+            i += 1
+        start, end = first.start_point, last.end_point
+        before = lines[start.row][: start.column]
+        after = lines[end.row][end.column :] if end.column else b""
+        if not before.strip() and not after.strip():
+            blocks[_last_row(last), start.column] = start.row
     return blocks
 
 
-def _first_row(outer: Node, blocks: dict[tuple[int, int], int]) -> int:
+def _first_row(outer: Node, blocks: dict[tuple[int, int], int], lines: list[bytes]) -> int:
     """First row, including the comments and decorators directly above at the same indent."""
-    row, column = outer.start_point.row, outer.start_point.column
-    while (above := blocks.get((row - 1, column))) is not None:
+    row = outer.start_point.row
+    indent = len(lines[row]) - len(lines[row].lstrip())
+    while (above := blocks.get((row - 1, indent))) is not None:
         row = above
     return row
 
@@ -196,38 +215,46 @@ def _signature(node: Node, source: bytes) -> str:
 def iter_definitions(root: Node, source: bytes) -> Iterator[tuple[Node, Symbol]]:
     """Every definition in source order, outer ones before the ones they contain."""
     blocks = _leading_blocks(root, source)
+    lines = source.split(b"\n")
     # An explicit stack, because generated code can nest deeper than Python's recursion limit.
-    stack: list[tuple[Node, str, bool]] = [(root, "", False)]
+    # Parents are carried along, because looking them up is slow in deep trees.
+    stack: list[tuple[Node, tuple[Node, ...], Node | None, str, str]]
+    stack = [(root, (), None, "", "")]
     while stack:
-        node, scope, in_class = stack.pop()
-        found = _definition(node)
+        node, wrappers, parent, scope, class_scope = stack.pop()
+        found = _definition(node, parent)
         if found:
             name, kind = found
             owner = scope
+            in_class = bool(scope) and scope == class_scope
             if node.type == "method_declaration" and node.child_by_field_name("receiver"):
                 owner, in_class = _go_receiver(node), True
+            if name.startswith("this."):
+                name = name.removeprefix("this.")
+                owner, in_class = class_scope or scope, True
             if "." in name:  # assigned to a member, as in `Cart.prototype.total = ...`
                 prefix, _, name = name.rpartition(".")
                 owner = f"{owner}.{prefix}" if owner else prefix
-                in_class = name != "exports"
+                in_class = True
             if kind == "function" and in_class:
                 kind = "method"
             qualname = f"{owner}.{name}" if owner else name
-            outer = _outer(node)
+            outer = _outer(node, wrappers)
             yield (
                 node,
                 Symbol(
                     name=name,
                     qualname=qualname,
                     kind=kind,
-                    start=_first_row(outer, blocks) + 1,
+                    start=_first_row(outer, blocks, lines) + 1,
                     end=_last_row(outer) + 1,
                     signature=_signature(node, source),
                 ),
             )
-            scope, in_class = qualname, kind not in {"function", "method"}
-        stack.extend((child, scope, in_class) for child in reversed(node.named_children))
-
-
-def symbols_in(root: Node, source: bytes) -> list[Symbol]:
-    return [symbol for _, symbol in iter_definitions(root, source)]
+            scope = qualname
+            if kind not in {"function", "method"}:
+                class_scope = qualname
+        around = (node, *wrappers) if node.type in WRAPPERS else ()
+        stack.extend(
+            (child, around, node, scope, class_scope) for child in reversed(node.named_children)
+        )

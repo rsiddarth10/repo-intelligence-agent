@@ -8,6 +8,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 
 from repointel.parsing import language_of
+from repointel.programs import find_program
 
 MAX_BYTES = 1_000_000
 MAX_LINE_BYTES = 5_000  # longer lines mean minified or generated content
@@ -18,7 +19,8 @@ SKIP_DIRS = {
 }  # fmt: skip
 LOCK_PATTERNS = (
     "*.lock", "*.lockb", "*.lock.hcl", "package-lock.json", "packages.lock.json",
-    "npm-shrinkwrap.json", "pnpm-lock.yaml", "go.sum",
+    "npm-shrinkwrap.json", "pnpm-lock.yaml", "go.sum", "go.work.sum",
+    "*.lockfile",
 )  # fmt: skip
 SECRET_PATTERNS = (
     ".env", ".env.*", ".env-*", ".env_*", ".envrc", "*.env", "*.pem", "*.key", "*.ppk", "*.p12",
@@ -29,7 +31,14 @@ SECRET_PATTERNS = (
 SAFE_ENV_EXAMPLES = {".env.example", ".env.sample", ".env.template"}
 # `secrets.yaml` holds values, but `secrets.py` is code.
 SECRET_STEMS = {"secret", "secrets", "credential", "credentials"}
-PRIVATE_KEY = re.compile(rb"^[ \t]*-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----", re.MULTILINE)
+# A header followed by key data, possibly inside a string where line breaks are written `\\n`.
+# A header alone is not a key: code that reads keys mentions it too.
+PRIVATE_KEY = re.compile(
+    rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
+    rb"(?:\s|\\[rn]|[\"'+,])*"
+    rb"(?:[A-Za-z-]+: [^\n\\]*(?:\s|\\[rn])+)*"
+    rb"[A-Za-z0-9+/=]{16}"
+)
 
 
 class DiscoveryError(Exception):
@@ -52,19 +61,18 @@ def _is_lock_file(name: str) -> bool:
 
 def _git_files(root: Path) -> list[str] | None:
     """Tracked and untracked-but-not-ignored files, or None outside a git repository."""
+    git = find_program("git")
     problem = "git is not installed"
-    try:
+    if git:
         result = subprocess.run(
             # fsmonitor can name a program to run, so never honour the repository's setting.
-            ["git", "-c", "core.fsmonitor=false", "ls-files", "-z",
+            [git, "-c", "core.fsmonitor=false", "ls-files", "-z",
              "--cached", "--others", "--exclude-standard"],
             cwd=root, capture_output=True, check=False, env={**os.environ, "LC_ALL": "C"},
         )  # fmt: skip
         if result.returncode == 0:
             return sorted({os.fsdecode(name) for name in result.stdout.split(b"\0") if name})
         problem = result.stderr.decode("utf-8", "replace").strip()
-    except OSError:
-        pass
     if any((folder / ".git").exists() for folder in (root, *root.parents)):
         # Without git there is no telling which files are ignored, and those can be private.
         raise DiscoveryError(f"git could not list the files of {root}: {problem}")

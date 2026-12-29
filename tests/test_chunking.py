@@ -1,3 +1,4 @@
+import os
 import subprocess
 import time
 
@@ -8,6 +9,7 @@ from repointel import discover
 from repointel.chunking import MAX_LINES, chunk_file
 from repointel.cli import app
 from repointel.discover import MAX_BYTES, DiscoveryError, source_files
+from repointel.programs import find_program
 
 PYTHON = '''import os
 
@@ -166,6 +168,28 @@ def test_F001_AC1_typescript_decorators_and_their_comments_belong_to_the_method(
     assert ("C.foo", "method", 2, 8) in symbols("a.ts", source)
 
 
+def test_F001_AC1_decorated_field_above_is_not_part_of_the_method():
+    source = (
+        "class C {\n  @Input() name: string;\n  foo() {\n  }\n  /* c */ x = 1;\n  bar() {}\n}\n"
+    )
+    found = symbols("a.ts", source)
+    assert {("C.foo", "method", 3, 4), ("C.bar", "method", 6, 6)} <= found
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("class C {\n  /** d */\n  @On('x') onX() {\n  }\n}\n", ("C.onX", "method", 2, 4)),
+        ("class C {\n  /** d */\n  @A() @B()\n  onX() {\n  }\n}\n", ("C.onX", "method", 2, 5)),
+        ("/** d */\ndeclare function f(): void;\n", ("f", "function", 1, 2)),
+        ("/** d */\nexport declare function f(): void;\n", ("f", "function", 1, 2)),
+        ("/** d */\ndeclare class K {\n}\n", ("K", "class", 1, 3)),
+    ],
+)
+def test_F001_AC1_doc_comment_above_any_form_of_definition(source, expected):
+    assert expected in symbols("a.ts", source)
+
+
 def test_F001_AC1_comment_above_the_first_definition_in_a_block():
     source = "class A:\n    # About f.\n    def f(self):\n        pass\nif x:\n    # About g.\n    def g(): pass\n"
     assert symbols("a.py", source) == {
@@ -193,6 +217,16 @@ def test_F001_AC1_comment_at_another_indent_belongs_to_the_code_before():
         ("export default class { f() {} }\n", {("default", "class"), ("default.f", "method")}),
         ("export default () => 1;\n", {("default", "function")}),
         ("function f() { return class G {}; }\n", {("f", "function"), ("f.G", "class")}),
+        ("const B = memo(function Button() {});\n", {("Button", "function")}),
+        ("app.get('/', function handler() {});\n", {("handler", "function")}),
+        (
+            "x({ a() {}, b: () => 1, 'c': function () {}, d: 2 });\n",
+            {("a", "function"), ("b", "function"), ("c", "function")},
+        ),
+        (
+            "class C { constructor() { this.h = () => 1; } }\n",
+            {("C", "class"), ("C.constructor", "method"), ("C.h", "method")},
+        ),
         ("list[0] = function () {};\nx = 1;\n", set()),
     ],
 )
@@ -321,6 +355,7 @@ SECRETS = [
     "credentials.toml", "terraform.tfvars", "terraform.tfstate", "id_ed25519",
 ]  # fmt: skip
 LOCKS = ["bun.lock", "pdm.lock", "flake.lock", "npm-shrinkwrap.json", "packages.lock.json"]
+LOCKS += ["gradle.lockfile", "go.work.sum"]
 
 
 @pytest.mark.parametrize("name", SECRETS + LOCKS)
@@ -330,11 +365,40 @@ def test_F001_AC5_secret_and_lock_file_names_are_skipped(tmp_path, name):
     assert [path for path, _ in source_files(tmp_path)] == ["secrets.py"]
 
 
-@pytest.mark.parametrize("header", ["RSA PRIVATE KEY", "OPENSSH PRIVATE KEY", "PRIVATE KEY"])
-def test_F001_AC5_private_keys_are_recognised_by_content(tmp_path, header):
-    (tmp_path / "deploy_key").write_text(f"-----BEGIN {header}-----\nabc\n")
-    (tmp_path / "check.py").write_text(f"if text.startswith('-----BEGIN {header}-----'): pass\n")
+HEADER = "-----BEGIN RSA PRIVATE KEY-----"
+DATA = "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        f"{HEADER}\n{DATA}\n",
+        f"{HEADER}\r\n{DATA}\r\n",
+        f"-----BEGIN PRIVATE KEY-----\n{DATA}\n",
+        f"{HEADER}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00\n\n{DATA}\n",
+        f'{{"private_key": "{HEADER}\\n{DATA}\\n"}}\n',
+        f'KEY = """{HEADER}\n{DATA}\n"""\n',
+        f'KEY = "{HEADER}\\n" +\n  "{DATA}"\n',
+    ],
+)
+def test_F001_AC5_private_keys_are_recognised_by_content(tmp_path, content):
+    (tmp_path / "config.json").write_text(content)
+    (tmp_path / "check.py").write_text(f"ok = text.startswith('{HEADER}') and valid\n")
     assert [path for path, _ in source_files(tmp_path)] == ["check.py"]
+
+
+def test_F001_AC5_a_program_in_the_repository_is_never_run_as_git(tmp_path, monkeypatch):
+    filename = "git.exe" if os.name == "nt" else "git"
+    installed, repository = tmp_path / "bin", tmp_path / "repo"
+    for folder in (installed, repository):
+        folder.mkdir()
+        (folder / filename).write_text("")
+        (folder / filename).chmod(0o755)
+    monkeypatch.chdir(repository)
+    monkeypatch.setenv("PATH", os.pathsep.join(["", ".", str(repository), str(installed)]))
+    assert find_program("git") == str(installed / filename)
+    monkeypatch.setenv("PATH", os.pathsep.join([".", str(repository)]))
+    assert find_program("git") is None
 
 
 def test_F001_AC5_git_failure_stops_instead_of_exposing_ignored_files(repo):
@@ -348,10 +412,7 @@ def test_F001_AC5_git_failure_stops_instead_of_exposing_ignored_files(repo):
 
 
 def test_F001_AC5_missing_git_stops_only_for_git_repositories(repo, monkeypatch):
-    def missing(*_args, **_kwargs):
-        raise FileNotFoundError
-
-    monkeypatch.setattr(discover.subprocess, "run", missing)
+    monkeypatch.setattr(discover, "find_program", lambda name: None)
     assert [path for path, _ in source_files(repo)] == [".env.example", "ok.py"]
     (repo / ".git").mkdir()
     with pytest.raises(DiscoveryError, match="not installed"):
