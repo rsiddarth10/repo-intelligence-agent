@@ -13,7 +13,7 @@ from repointel import __version__
 from repointel.chunking import chunk_file
 from repointel.discover import DiscoveryError, source_files
 from repointel.embedding import Embedder, LocalEmbedder, ModelUnavailable
-from repointel.index import Index, IndexUpdate
+from repointel.index import Index, IndexUpdate, default_index_path
 from repointel.search import search as run_search
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
@@ -81,16 +81,17 @@ def _open_index(
             "The embedding model could not be loaded. It is downloaded on first use, so check your"
             f" connection, or use --no-vectors for keyword search only. ({error})"
         ) from error
-    with Index(root) as index:
-        try:
-            update = index.update(embedder, _progress)
-        except DiscoveryError as error:
-            raise _fail(str(error)) from error
-        except sqlite3.DatabaseError as error:
-            raise _fail(
-                f"The index can't be used ({error}). If no other command is using it, delete"
-                f" {index.database} and try again."
-            ) from error
+    try:
+        index = Index(root)
+        update = index.update(embedder, _progress)
+    except DiscoveryError as error:
+        raise _fail(str(error)) from error
+    except sqlite3.DatabaseError as error:
+        raise _fail(
+            f"The index can't be used ({error}). If no other command is using it, delete"
+            f" {default_index_path(root)} and try again."
+        ) from error
+    with index:
         yield index, embedder, update
 
 
@@ -119,7 +120,7 @@ def search(
         typer.echo("No matches.")
     for hit in hits:
         chunk = hit.chunk
-        note = "" if hit.keyword_rank else "  (similar meaning, no shared words)"
+        note = "" if hit.shares_words else "  (similar meaning, no shared words)"
         typer.echo(
             f"{chunk.path}:{chunk.start}-{chunk.end} {chunk.kind} {chunk.name}".rstrip() + note
         )

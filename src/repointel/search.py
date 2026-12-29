@@ -63,12 +63,18 @@ class Hit:
     score: float
     keyword_rank: int | None
     vector_rank: int | None
+    shares_words: bool  # false when only the meaning is similar
+
+
+def _terms(query: str) -> list[str]:
+    """The words worth matching: all of them if the query has nothing but stop words."""
+    unique = list(dict.fromkeys(words(query)))
+    return [w for w in unique if w not in STOP_WORDS] or unique
 
 
 def keyword_ranking(index: Index, query: str, limit: int = CANDIDATES) -> list[int]:
     """Chunk ids ordered by BM25. A match in a symbol's name counts most."""
-    unique = list(dict.fromkeys(words(query)))
-    terms = [w for w in unique if w not in STOP_WORDS] or unique
+    terms = _terms(query)
     if not terms:
         return []
     match = " OR ".join(f'"{term}"' for term in terms)
@@ -107,10 +113,11 @@ def defining_chunks(index: Index, query: str) -> list[int]:
             rows = index.db.execute(
                 "SELECT chunks.id FROM symbols JOIN chunks ON chunks.path = symbols.path"
                 ' AND symbols.start BETWEEN chunks.start AND chunks."end"'
-                f" WHERE symbols.name = ? COLLATE {collation}"
-                f" AND ('.' || symbols.qualname) LIKE '%.' || ? ESCAPE '\\'"
+                f" WHERE symbols.name = ?2 COLLATE {collation}"
+                " AND substr('.' || symbols.qualname, -length(?1) - 1) = '.' || ?1"
+                f" COLLATE {collation}"
                 " ORDER BY symbols.path, symbols.start",
-                (name.rpartition(".")[2], name.replace("_", "\\_")),
+                (name, name.rpartition(".")[2]),
             ).fetchall()
             found += [row[0] for row in rows]
             if rows:
@@ -136,6 +143,11 @@ def search(
     }
     for c in defining_chunks(index, query):
         scores[c] = scores.get(c, 0) + 1  # more than both rankings can add up to
-        keyword.setdefault(c, CANDIDATES + 1)
     best = sorted(scores, key=lambda c: (-scores[c], c))[:limit]
-    return [Hit(index.chunk(c), scores[c], keyword.get(c), vector.get(c)) for c in best]
+    terms = set(_terms(query))
+    hits = []
+    for c in best:
+        chunk = index.chunk(c)
+        shares = not terms.isdisjoint(words(f"{chunk.name} {chunk.path} {chunk.text}"))
+        hits.append(Hit(chunk, scores[c], keyword.get(c), vector.get(c), shares))
+    return hits

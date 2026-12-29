@@ -1,3 +1,5 @@
+import sqlite3
+
 import pytest
 from typer.testing import CliRunner
 
@@ -158,6 +160,26 @@ def test_F002_AC4_results_by_meaning_only_are_labelled(write, monkeypatch):
     assert label not in CliRunner().invoke(cli.app, ["search", root, "f"]).stdout
 
 
+def test_F002_AC4_label_is_right_when_many_chunks_match(write):
+    # Short functions lead the keyword ranking and long ones the ranking by meaning, so many
+    # chunks that do contain the word are missing from the keyword ranking's best 50.
+    short = {f"a{i}.py": f"def command{i}(): pass\n" for i in range(40)}
+    long = {f"b{i}.py": f"def command{i}(): return 1 + 2 + 3 + 4 + 5\n" for i in range(40)}
+    root = write(short | long | {"z.py": "x = 1\n"})
+    embedder = FakeEmbedder({"pass": 3})
+    with Index(root) as idx:
+        idx.update(embedder)
+        hits = search(idx, "command", embedder, limit=81)
+    assert len([h for h in hits if h.keyword_rank is None]) > 20
+    assert {h.chunk.path for h in hits if not h.shares_words} == {"z.py"}
+
+
+def test_F002_AC4_very_long_query(write):
+    with Index(write({"a.py": "def f(): pass\n"})) as idx:
+        idx.update()
+        search(idx, "a." * 50_000 + "f")
+
+
 def test_F002_AC4_no_matches_is_reported(write):
     root = write({"a.py": "def f(): pass\n"})
     result = CliRunner().invoke(cli.app, ["search", str(root), "zebra", "--no-vectors"])
@@ -194,6 +216,35 @@ def test_F002_AC9_waits_for_another_writer(write):
         assert second.db.execute("PRAGMA busy_timeout").fetchone() == (60_000,)
         first.db.rollback()
         assert second.update().changed == 1
+
+
+def test_F002_AC9_concurrent_edit_never_gets_the_vector_of_old_text(write):
+    root = write({"a.py": "def old(): pass  # alpha\n"})
+    topics = {"alpha": 1, "beta": 2}
+
+    class Interrupted(FakeEmbedder):
+        def embed_documents(self, texts):
+            write({"a.py": "def new(): pass  # beta\n"})
+            with Index(root) as other:
+                other.update()
+            return super().embed_documents(texts)
+
+    with Index(root) as idx:
+        idx.update(Interrupted(topics))
+        embedder = FakeEmbedder(topics)
+        assert idx.update(embedder).embedded == 1
+        _, matrix = idx.vectors()
+        assert float(matrix[0] @ embedder.embed_query("beta")) > 0.99
+
+
+def test_F002_AC9_locked_index_is_explained(write, monkeypatch):
+    def locked(*_args):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(cli, "Index", locked)
+    result = CliRunner().invoke(cli.app, ["index", str(write({"a.py": "x\n"})), "--no-vectors"])
+    assert result.exit_code == 1
+    assert "database is locked" in result.stderr
 
 
 def test_F002_AC9_damaged_index_is_rebuilt(write):

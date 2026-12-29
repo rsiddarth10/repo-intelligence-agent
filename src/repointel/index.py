@@ -16,7 +16,7 @@ from repointel.embedding import Embedder, Vectors, cache_home
 from repointel.parsing import Symbol
 
 # Increase when the tables or the way files are chunked change; old indexes are then rebuilt.
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 EMBED_BATCH = 64
 
 SCHEMA = """
@@ -29,7 +29,8 @@ CREATE TABLE symbols (
 CREATE INDEX symbols_by_path ON symbols (path);
 CREATE INDEX symbols_by_name ON symbols (name);
 CREATE TABLE chunks (
-    id INTEGER PRIMARY KEY, path TEXT NOT NULL, start INTEGER NOT NULL, "end" INTEGER NOT NULL,
+    -- Ids are never reused: a slow embedding run must not write to a chunk added since.
+    id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL, start INTEGER NOT NULL, "end" INTEGER NOT NULL,
     kind TEXT NOT NULL, name TEXT NOT NULL, text TEXT NOT NULL, vector BLOB
 );
 CREATE INDEX chunks_by_path ON chunks (path);
