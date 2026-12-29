@@ -1,0 +1,276 @@
+import subprocess
+
+import pytest
+from typer.testing import CliRunner
+
+from repointel.chunking import MAX_LINES, chunk_file
+from repointel.cli import app
+from repointel.discover import MAX_BYTES, source_files
+
+PYTHON = '''import os
+
+# Adds tax.
+@cached
+def tax(amount):
+    def helper():
+        pass
+    return amount
+
+
+class Cart:
+    """A cart."""
+
+    def total(self):
+        return 1
+
+    @property
+    async def size(self):
+        return 2
+'''
+JAVASCRIPT = """import x from 'x';
+
+/** Adds. */
+export function add(a, b) {
+  return a + b;
+}
+
+const mul = (a, b) => a * b;
+
+export default class Cart {
+  total() {
+    return 1;
+  }
+  onClick = () => {
+    return 2;
+  };
+}
+"""
+TYPESCRIPT = """export interface Item {
+  price: number;
+}
+type Id = string;
+enum Color { Red }
+export abstract class Cart<T> {
+  total(items: T[]): number {
+    return 0;
+  }
+}
+"""
+GO = """package cart
+
+// Cart holds items.
+type Cart struct {
+	items []int
+}
+
+// Total sums.
+func (c *Cart) Total() int {
+	return 0
+}
+
+func New() *Cart { return nil }
+"""
+JAVA = """package shop;
+
+/** A cart. */
+public class Cart {
+    public Cart() {}
+
+    @Override
+    public int total() {
+        return 1;
+    }
+}
+
+interface Priced {
+    int price();
+}
+"""
+
+
+def symbols(path, source):
+    parsed = chunk_file(path, source.encode())
+    return {(s.qualname, s.kind, s.start, s.end) for s in parsed.symbols}
+
+
+@pytest.mark.parametrize(
+    ("path", "source", "expected"),
+    [
+        (
+            "a.py",
+            PYTHON,
+            {
+                ("tax", "function", 3, 8),
+                ("tax.helper", "function", 6, 7),
+                ("Cart", "class", 11, 19),
+                ("Cart.total", "method", 14, 15),
+                ("Cart.size", "method", 17, 19),
+            },
+        ),
+        (
+            "a.js",
+            JAVASCRIPT,
+            {
+                ("add", "function", 3, 6),
+                ("mul", "function", 8, 8),
+                ("Cart", "class", 10, 17),
+                ("Cart.total", "method", 11, 13),
+                ("Cart.onClick", "method", 14, 16),
+            },
+        ),
+        (
+            "a.ts",
+            TYPESCRIPT,
+            {
+                ("Item", "interface", 1, 3),
+                ("Id", "type", 4, 4),
+                ("Color", "enum", 5, 5),
+                ("Cart", "class", 6, 10),
+                ("Cart.total", "method", 7, 9),
+            },
+        ),
+        (
+            "a.go",
+            GO,
+            {
+                ("Cart", "type", 3, 6),
+                ("Cart.Total", "method", 8, 11),
+                ("New", "function", 13, 13),
+            },
+        ),
+        (
+            "A.java",
+            JAVA,
+            {
+                ("Cart", "class", 3, 11),
+                ("Cart.Cart", "method", 5, 5),
+                ("Cart.total", "method", 7, 10),
+                ("Priced", "interface", 13, 15),
+                ("Priced.price", "method", 14, 14),
+            },
+        ),
+    ],
+)
+def test_F001_AC1_symbols_have_names_kinds_and_exact_lines(path, source, expected):
+    assert symbols(path, source) == expected
+
+
+def test_F001_AC1_trailing_comment_of_previous_code_is_not_a_doc_comment():
+    assert symbols("a.py", "x = 1  # about x\ndef f():\n    pass\n") == {("f", "function", 2, 3)}
+
+
+def test_F001_AC2_function_within_the_limit_stays_whole():
+    body = "\n".join(f"    x{i} = {i}" for i in range(MAX_LINES - 1))
+    parsed = chunk_file("a.py", f"import os\n\ndef f():\n{body}\n\ny = 1\n".encode())
+    (chunk,) = [c for c in parsed.chunks if c.name == "f"]
+    assert (chunk.start, chunk.end) == (3, 2 + MAX_LINES)
+    assert chunk.text.startswith("def f():")
+    assert chunk.text.endswith(f"x{MAX_LINES - 2} = {MAX_LINES - 2}")
+
+
+def test_F001_AC2_long_function_is_split_and_parts_keep_the_name():
+    body = "\n".join(f"    x{i} = {i}" for i in range(MAX_LINES * 2))
+    parts = chunk_file("a.py", f"def f():\n{body}\n".encode()).chunks
+    assert [(c.name, c.kind) for c in parts] == [("f", "function")] * 3
+    assert [c.start for c in parts] == [1, 1 + MAX_LINES, 1 + 2 * MAX_LINES]
+
+
+BIG_CLASS = "class Big:\n    limit = 3\n" + "".join(
+    f"\n    def m{i}(self):\n        return {i}\n\n    after_{i} = {i}\n" for i in range(30)
+)
+
+
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        ("a.py", PYTHON),
+        ("a.js", JAVASCRIPT),
+        ("a.ts", TYPESCRIPT),
+        ("a.go", GO),
+        ("A.java", JAVA),
+        ("big.py", BIG_CLASS),
+        ("one_line.js", "function a(){} function b(){}\nlet c = 1;"),
+        ("windows.py", PYTHON.replace("\n", "\r\n")),
+        ("notes.md", "# Title\n\n" + "line\n" * 300),
+        ("empty.py", ""),
+    ],
+)
+def test_F001_AC3_chunks_cover_every_line_once(path, source):
+    lines = [line.removesuffix("\r") for line in source.split("\n")]
+    seen = []
+    for chunk in chunk_file(path, source.encode()).chunks:
+        assert chunk.text == "\n".join(lines[chunk.start - 1 : chunk.end])
+        seen.extend(range(chunk.start, chunk.end + 1))
+    assert len(seen) == len(set(seen)), "chunks overlap"
+    missing = [n for n, line in enumerate(lines, 1) if line.strip() and n not in seen]
+    assert missing == []
+
+
+def test_F001_AC3_large_class_is_chunked_by_method():
+    names = {c.name for c in chunk_file("a.py", BIG_CLASS.encode()).chunks}
+    assert {"Big", "Big.m0", "Big.m29"} <= names
+
+
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        ("bad.py", b"def f(:\n  return ((\nclass\n"),
+        ("bad.ts", b"export class { ( => \n"),
+        ("latin.py", b"x = '\xe9\xff'\n"),
+        ("code.rb", b"def hello\n  1\nend\n"),
+        ("deep.js", b"x = " + b"(" * 3000 + b")" * 900),
+    ],
+)
+def test_F001_AC4_unparseable_files_still_produce_chunks(path, source):
+    assert chunk_file(path, source).chunks
+
+
+@pytest.fixture
+def repo(tmp_path):
+    (tmp_path / "ok.py").write_text("x = 1\n")
+    (tmp_path / ".env").write_text("TOKEN=1\n")
+    (tmp_path / ".env.example").write_text("TOKEN=\n")
+    (tmp_path / "server.pem").write_text("key\n")
+    (tmp_path / "package-lock.json").write_text("{}\n")
+    (tmp_path / "logo.png").write_bytes(b"\x89PNG\0\0")
+    (tmp_path / "huge.txt").write_text("a\n" * MAX_BYTES)
+    (tmp_path / "min.js").write_text("x=1;" * 5000)
+    (tmp_path / "node_modules").mkdir()
+    (tmp_path / "node_modules" / "dep.js").write_text("x\n")
+    return tmp_path
+
+
+def test_F001_AC5_unwanted_files_are_skipped_without_git(repo):
+    assert [path for path, _ in source_files(repo)] == [".env.example", "ok.py"]
+
+
+def test_F001_AC5_gitignored_files_are_skipped(repo):
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    (repo / ".gitignore").write_text("ignored.py\n")
+    (repo / "ignored.py").write_text("x = 1\n")
+    found = [path for path, _ in source_files(repo)]
+    assert found == [".env.example", ".gitignore", "ok.py"]
+
+
+def test_F001_AC5_symbolic_links_are_skipped(repo, tmp_path_factory):
+    outside = tmp_path_factory.mktemp("outside")
+    (outside / "private.py").write_text("secret = 1\n")
+    try:
+        (repo / "link.py").symlink_to(outside / "private.py")
+        (repo / "linked").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("this account can't create symbolic links")
+    assert [path for path, _ in source_files(repo)] == [".env.example", "ok.py"]
+
+
+def test_F001_AC6_chunks_command_prints_locations(tmp_path):
+    (tmp_path / "a.py").write_text("import os\n\ndef f():\n    pass\n")
+    result = CliRunner().invoke(app, ["chunks", str(tmp_path)])
+    assert result.exit_code == 0
+    assert result.stdout.splitlines() == ["a.py:1-1 module", "a.py:3-4 function f"]
+
+
+def test_F001_AC6_chunks_command_rejects_a_missing_folder(tmp_path):
+    result = CliRunner().invoke(app, ["chunks", str(tmp_path / "nope")])
+    assert result.exit_code == 1
+    assert "is not a folder" in result.stderr
