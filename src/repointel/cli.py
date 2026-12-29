@@ -1,5 +1,6 @@
 """Command line interface."""
 
+import sqlite3
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -85,6 +86,11 @@ def _open_index(
             update = index.update(embedder, _progress)
         except DiscoveryError as error:
             raise _fail(str(error)) from error
+        except sqlite3.DatabaseError as error:
+            raise _fail(
+                f"The index can't be used ({error}). If no other command is using it, delete"
+                f" {index.database} and try again."
+            ) from error
         yield index, embedder, update
 
 
@@ -113,6 +119,9 @@ def search(
         typer.echo("No matches.")
     for hit in hits:
         chunk = hit.chunk
-        typer.echo(f"{chunk.path}:{chunk.start}-{chunk.end} {chunk.kind} {chunk.name}".rstrip())
+        note = "" if hit.keyword_rank else "  (similar meaning, no shared words)"
+        typer.echo(
+            f"{chunk.path}:{chunk.start}-{chunk.end} {chunk.kind} {chunk.name}".rstrip() + note
+        )
         preview = [line for line in chunk.text.split("\n") if line.strip()][:3]
         typer.echo("".join(f"    {line[:120]}\n" for line in preview))

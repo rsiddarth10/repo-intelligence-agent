@@ -69,10 +69,24 @@ class Index:
         self.root = root.resolve()
         self.database = database or default_index_path(root)
         self.database.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(self.database)
+        self.db = self._connect()
         self._matrix: tuple[list[int], Vectors] | None = None
         if self._meta("schema") != SCHEMA_VERSION:
             self._create()
+
+    def _connect(self) -> sqlite3.Connection:
+        # Another command may be updating the same index, so wait for it.
+        db = sqlite3.connect(self.database, timeout=60)
+        try:
+            db.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        except sqlite3.OperationalError:
+            raise
+        except sqlite3.DatabaseError:
+            # Not a database any more. It only holds derived data, so start again.
+            db.close()
+            self.database.unlink()
+            db = sqlite3.connect(self.database, timeout=60)
+        return db
 
     def __enter__(self) -> Self:
         return self

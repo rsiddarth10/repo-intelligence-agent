@@ -1,5 +1,6 @@
 """Find relevant chunks by keyword and by meaning."""
 
+import re
 from dataclasses import dataclass
 
 import numpy as np
@@ -53,6 +54,8 @@ STOP_WORDS = frozenset(
     ]
 )
 
+_NAME = re.compile(r"[^\W\d]\w*(?:\.[^\W\d]\w*)*")
+
 
 @dataclass(frozen=True)
 class Hit:
@@ -88,10 +91,39 @@ def vector_ranking(
     return [ids[i] for i in np.argsort(-scores, kind="stable")[:limit]]
 
 
+def _identifiers(query: str) -> list[str]:
+    """Names the query clearly refers to: `Cart.total`, `cart_total`, `getTotal`, or a lone word."""
+    names = _NAME.findall(query)
+    if len(names) == 1 and names[0] == query.strip():
+        return names
+    return [n for n in names if "." in n or "_" in n.strip("_") or re.search(r"[a-z][A-Z]", n)]
+
+
+def defining_chunks(index: Index, query: str) -> list[int]:
+    """Chunks that define a symbol the query names exactly, or else ignoring case."""
+    found: list[int] = []
+    for name in _identifiers(query):
+        for collation in ("BINARY", "NOCASE"):
+            rows = index.db.execute(
+                "SELECT chunks.id FROM symbols JOIN chunks ON chunks.path = symbols.path"
+                ' AND symbols.start BETWEEN chunks.start AND chunks."end"'
+                f" WHERE symbols.name = ? COLLATE {collation}"
+                f" AND ('.' || symbols.qualname) LIKE '%.' || ? ESCAPE '\\'"
+                " ORDER BY symbols.path, symbols.start",
+                (name.rpartition(".")[2], name.replace("_", "\\_")),
+            ).fetchall()
+            found += [row[0] for row in rows]
+            if rows:
+                break
+    return list(dict.fromkeys(found))
+
+
 def search(
     index: Index, query: str, embedder: Embedder | None = None, limit: int = 10
 ) -> list[Hit]:
-    """Combine both rankings with reciprocal rank fusion."""
+    """Definitions of a symbol named in the query, then reciprocal rank fusion of both rankings."""
+    if not words(query):
+        return []
     keyword = {c: rank for rank, c in enumerate(keyword_ranking(index, query), 1)}
     vector = (
         {c: rank for rank, c in enumerate(vector_ranking(index, embedder, query), 1)}
@@ -102,5 +134,8 @@ def search(
         c: sum(1 / (RRF_K + ranking[c]) for ranking in (keyword, vector) if c in ranking)
         for c in keyword | vector
     }
+    for c in defining_chunks(index, query):
+        scores[c] = scores.get(c, 0) + 1  # more than both rankings can add up to
+        keyword.setdefault(c, CANDIDATES + 1)
     best = sorted(scores, key=lambda c: (-scores[c], c))[:limit]
     return [Hit(index.chunk(c), scores[c], keyword.get(c), vector.get(c)) for c in best]

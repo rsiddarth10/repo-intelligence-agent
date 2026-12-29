@@ -64,6 +64,51 @@ def test_F002_AC2_partial_and_exact_identifiers(write):
         assert names(search(idx, "getCartTotal"))[0] == "getCartTotal"
 
 
+def long_function(name):
+    return f"def {name}(x):\n" + "".join(f"    step{i} = x + {i}\n" for i in range(40))
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("parse", "parse"),
+        ("cart_total", "cart_total"),
+        ("where is cart_total computed", "cart_total"),
+        ("PARSE", "parse"),
+        ("Shop.checkout", "Shop"),
+        ("run", "run"),
+    ],
+)
+def test_F002_AC2_long_definition_beats_short_callers_and_similar_names(
+    write, hybrid, query, expected
+):
+    root = write(
+        {
+            "a.py": "def parse_line(): return parse(parse(1))\n\ndef use(): return parse(2)\n",
+            "b.py": "def test_cart_total():\n    cart_total(1)\n\ndef caller(): return cart_total(2)\n",
+            "c.py": "class Shop:\n    def checkout(self): pass\n",
+            "d.py": "def checkout(): return Shop().checkout()\n",
+            "e.py": "def run_all(): run(); run()\n",
+            "y.py": long_function("run"),
+            "z.py": long_function("parse") + "\n" + long_function("cart_total"),
+        }
+    )
+    embedder = FakeEmbedder({"parse_line": 1, "parse": 1, "caller": 2, "cart_total": 2})
+    with Index(root) as idx:
+        idx.update(embedder)
+        assert names(search(idx, query, embedder if hybrid else None))[0] == expected
+
+
+def test_F002_AC2_ordinary_words_do_not_count_as_names(write):
+    root = write(
+        {"a.py": "def update(): pass\n", "b.py": "def tax():\n    pass  # update tax rate\n"}
+    )
+    with Index(root) as idx:
+        idx.update()
+        assert names(search(idx, "update the tax rate"))[0] == "tax"
+
+
 def test_F002_AC3_both_rankings_contribute(write):
     filler = {f"f{i:02}.py": f"def other{i}(): pass\n" for i in range(20)}
     root = write(
@@ -98,6 +143,21 @@ def test_F002_AC4_any_query_is_safe(write, query):
         search(idx, query)
 
 
+def test_F002_AC4_query_without_words_finds_nothing(write):
+    embedder = FakeEmbedder()
+    with Index(write({"a.py": "def f(): pass\n"})) as idx:
+        idx.update(embedder)
+        assert search(idx, "!!!", embedder) == []
+
+
+def test_F002_AC4_results_by_meaning_only_are_labelled(write, monkeypatch):
+    monkeypatch.setattr(cli, "LocalEmbedder", FakeEmbedder)
+    root = str(write({"a.py": "def f(): pass\n"}))
+    label = "similar meaning, no shared words"
+    assert label in CliRunner().invoke(cli.app, ["search", root, "zebra"]).stdout
+    assert label not in CliRunner().invoke(cli.app, ["search", root, "f"]).stdout
+
+
 def test_F002_AC4_no_matches_is_reported(write):
     root = write({"a.py": "def f(): pass\n"})
     result = CliRunner().invoke(cli.app, ["search", str(root), "zebra", "--no-vectors"])
@@ -124,6 +184,25 @@ def test_F002_AC5_new_model_re_embeds_everything(write):
         idx.update(FakeEmbedder(name="one"))
         update = idx.update(FakeEmbedder(name="two"))
         assert (update.changed, update.embedded) == (0, 2)
+
+
+def test_F002_AC9_waits_for_another_writer(write):
+    root = write({"a.py": "def a(): pass\n"})
+    with Index(root) as first, Index(root) as second:
+        first.db.execute("BEGIN IMMEDIATE")
+        # Longer than SQLite's own 5 seconds would make the test slow; the setting is what counts.
+        assert second.db.execute("PRAGMA busy_timeout").fetchone() == (60_000,)
+        first.db.rollback()
+        assert second.update().changed == 1
+
+
+def test_F002_AC9_damaged_index_is_rebuilt(write):
+    root = write({"a.py": "def a(): pass\n"})
+    with Index(root) as idx:
+        idx.update()
+    idx.database.write_bytes(b"not a database" * 100)
+    with Index(root) as idx:
+        assert idx.update().changed == 1
 
 
 def test_old_schema_is_rebuilt(write, monkeypatch):
