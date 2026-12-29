@@ -235,7 +235,7 @@ def iter_definitions(root: Node, source: bytes) -> Iterator[tuple[Node, Symbol]]
             if "." in name:  # assigned to a member, as in `Cart.prototype.total = ...`
                 prefix, _, name = name.rpartition(".")
                 owner = f"{owner}.{prefix}" if owner else prefix
-                in_class = True
+                in_class = name != "exports"
             if kind == "function" and in_class:
                 kind = "method"
             qualname = f"{owner}.{name}" if owner else name

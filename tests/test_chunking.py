@@ -211,6 +211,9 @@ def test_F001_AC1_comment_at_another_indent_belongs_to_the_code_before():
     [
         ("const Cart = class { total() {} };\n", {("Cart", "class"), ("Cart.total", "method")}),
         ("module.exports = class E { f() {} };\n", {("E", "class"), ("E.f", "method")}),
+        ("module.exports = function () {};\n", {("module.exports", "function")}),
+        ("module.exports = () => {};\n", {("module.exports", "function")}),
+        ("module.exports = class {};\n", {("module.exports", "class")}),
         ("exports.foo = function () {};\n", {("foo", "function")}),
         ("module.exports.foo = () => 1;\n", {("foo", "function")}),
         ("Foo.prototype.bar = function () {};\n", {("Foo.bar", "method")}),
@@ -377,6 +380,7 @@ DATA = "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo"
         f"-----BEGIN PRIVATE KEY-----\n{DATA}\n",
         f"{HEADER}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00\n\n{DATA}\n",
         f'{{"private_key": "{HEADER}\\n{DATA}\\n"}}\n',
+        f'"{{\\"private_key\\": \\"{HEADER}\\\\n{DATA}\\"}}"\n',
         f'KEY = """{HEADER}\n{DATA}\n"""\n',
         f'KEY = "{HEADER}\\n" +\n  "{DATA}"\n',
     ],
@@ -385,6 +389,17 @@ def test_F001_AC5_private_keys_are_recognised_by_content(tmp_path, content):
     (tmp_path / "config.json").write_text(content)
     (tmp_path / "check.py").write_text(f"ok = text.startswith('{HEADER}') and valid\n")
     assert [path for path, _ in source_files(tmp_path)] == ["check.py"]
+
+
+@pytest.mark.parametrize(
+    "filler",
+    ["a: " * 50_000 + "!", "a: v \n\n" * 20_000 + "!", " " * 100_000 + "!", "\\n" * 50_000 + "!",
+     "a: \\n" * 20_000 + "!", HEADER * 2_000],
+)  # fmt: skip
+def test_F001_AC5_key_detection_is_fast_on_hostile_files(filler):
+    started = time.perf_counter()
+    assert not discover.PRIVATE_KEY.search(f"{HEADER}\n{filler}".encode())
+    assert time.perf_counter() - started < 2
 
 
 def test_F001_AC5_a_program_in_the_repository_is_never_run_as_git(tmp_path, monkeypatch):

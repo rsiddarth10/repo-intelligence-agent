@@ -33,10 +33,11 @@ SAFE_ENV_EXAMPLES = {".env.example", ".env.sample", ".env.template"}
 SECRET_STEMS = {"secret", "secrets", "credential", "credentials"}
 # A header followed by key data, possibly inside a string where line breaks are written `\\n`.
 # A header alone is not a key: code that reads keys mentions it too.
+# Each header line ends at exactly one line break, so matching time stays linear.
 PRIVATE_KEY = re.compile(
-    rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
-    rb"(?:\s|\\[rn]|[\"'+,])*"
-    rb"(?:[A-Za-z-]+: [^\n\\]*(?:\s|\\[rn])+)*"
+    rb"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----"
+    rb"(?:\s|\\+[rn]|[\"'+,])*"
+    rb"(?:[A-Za-z-]{1,40}: [^\n\\]*(?:\n|\\+[rn])(?:\s|\\+[rn])*){0,10}"
     rb"[A-Za-z0-9+/=]{16}"
 )
 
