@@ -1,4 +1,11 @@
 {
   "title": "AST-based code chunking",
-  "status": "spec"
+  "status": "shipped",
+  "approvedSpec": "f02e7a6e48256874",
+  "check": {
+    "passed": true,
+    "fingerprint": "5e6c5d5786931e22",
+    "at": "2026-12-29T20:24:32.831Z"
+  },
+  "shippedAt": "2026-12-29T20:28:05.384Z"
 }
