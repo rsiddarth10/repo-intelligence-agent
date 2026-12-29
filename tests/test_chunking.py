@@ -1,11 +1,13 @@
 import subprocess
+import time
 
 import pytest
 from typer.testing import CliRunner
 
+from repointel import discover
 from repointel.chunking import MAX_LINES, chunk_file
 from repointel.cli import app
-from repointel.discover import MAX_BYTES, source_files
+from repointel.discover import MAX_BYTES, DiscoveryError, source_files
 
 PYTHON = '''import os
 
@@ -159,6 +161,58 @@ def test_F001_AC1_trailing_comment_of_previous_code_is_not_a_doc_comment():
     assert symbols("a.py", "x = 1  # about x\ndef f():\n    pass\n") == {("f", "function", 2, 3)}
 
 
+def test_F001_AC1_typescript_decorators_and_their_comments_belong_to_the_method():
+    source = "class C {\n  /** Doc. */\n  @Get()\n  @Auth({\n    a: 1,\n  })\n  foo() {\n  }\n}\n"
+    assert ("C.foo", "method", 2, 8) in symbols("a.ts", source)
+
+
+def test_F001_AC1_comment_above_the_first_definition_in_a_block():
+    source = "class A:\n    # About f.\n    def f(self):\n        pass\nif x:\n    # About g.\n    def g(): pass\n"
+    assert symbols("a.py", source) == {
+        ("A", "class", 1, 4),
+        ("A.f", "method", 2, 4),
+        ("g", "function", 6, 7),
+    }
+    parsed = chunk_file("a.py", source.encode())
+    assert [s.signature for s in parsed.symbols] == ["class A", "def f(self)", "def g()"]
+
+
+def test_F001_AC1_comment_at_another_indent_belongs_to_the_code_before():
+    source = "def f():\n    pass\n    # end of f\ndef g():\n    pass\n"
+    assert ("g", "function", 4, 5) in symbols("a.py", source)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("const Cart = class { total() {} };\n", {("Cart", "class"), ("Cart.total", "method")}),
+        ("module.exports = class E { f() {} };\n", {("E", "class"), ("E.f", "method")}),
+        ("exports.foo = function () {};\n", {("foo", "function")}),
+        ("module.exports.foo = () => 1;\n", {("foo", "function")}),
+        ("Foo.prototype.bar = function () {};\n", {("Foo.bar", "method")}),
+        ("export default class { f() {} }\n", {("default", "class"), ("default.f", "method")}),
+        ("export default () => 1;\n", {("default", "function")}),
+        ("function f() { return class G {}; }\n", {("f", "function"), ("f.G", "class")}),
+        ("list[0] = function () {};\nx = 1;\n", set()),
+    ],
+)
+def test_F001_AC1_javascript_expressions_that_define_things(source, expected):
+    assert {(name, kind) for name, kind, _, _ in symbols("a.js", source)} == expected
+
+
+@pytest.mark.parametrize(
+    ("path", "source", "name"),
+    [
+        ("a.go", "package a\ntype Store interface {\n\tGet(k string) int\n}\n", "Store.Get"),
+        ("a.ts", "interface Store {\n  get(k: string): number;\n}\n", "Store.get"),
+        ("a.ts", "abstract class Store {\n  abstract get(): number;\n}\n", "Store.get"),
+        ("a.ts", "declare function get(): number;\n", "get"),
+    ],
+)
+def test_F001_AC1_declarations_without_a_body(path, source, name):
+    assert name in {found for found, _, _, _ in symbols(path, source)}
+
+
 def test_F001_AC2_function_within_the_limit_stays_whole():
     body = "\n".join(f"    x{i} = {i}" for i in range(MAX_LINES - 1))
     parsed = chunk_file("a.py", f"import os\n\ndef f():\n{body}\n\ny = 1\n".encode())
@@ -173,6 +227,24 @@ def test_F001_AC2_long_function_is_split_and_parts_keep_the_name():
     parts = chunk_file("a.py", f"def f():\n{body}\n".encode()).chunks
     assert [(c.name, c.kind) for c in parts] == [("f", "function")] * 3
     assert [c.start for c in parts] == [1, 1 + MAX_LINES, 1 + 2 * MAX_LINES]
+
+
+def test_F001_AC2_nested_function_is_not_cut_when_its_parent_is_split():
+    before = "\n".join(f"    a{i} = {i}" for i in range(110))
+    helper = "\n".join(f"        b{i} = {i}" for i in range(30))
+    parts = chunk_file(
+        "a.py", f"def outer():\n{before}\n    def helper():\n{helper}\n".encode()
+    ).chunks
+    assert [(c.start, c.end) for c in parts] == [(1, 111), (112, 142)]
+
+
+def test_F001_AC4_pathological_files_finish_quickly():
+    comments = b"// note\n" * 60_000 + b"function f() {}\n"
+    nested = b"function f() {\n" * 3000 + b"}\n" * 3000
+    started = time.perf_counter()
+    assert chunk_file("a.js", comments).symbols[0].start == 1
+    assert len(chunk_file("b.js", nested).symbols) == 3000
+    assert time.perf_counter() - started < 10
 
 
 BIG_CLASS = "class Big:\n    limit = 3\n" + "".join(
@@ -242,6 +314,48 @@ def repo(tmp_path):
 
 def test_F001_AC5_unwanted_files_are_skipped_without_git(repo):
     assert [path for path, _ in source_files(repo)] == [".env.example", "ok.py"]
+
+
+SECRETS = [
+    ".envrc", ".env-prod", ".git-credentials", "key.ppk", "secret.yaml", "secrets.json",
+    "credentials.toml", "terraform.tfvars", "terraform.tfstate", "id_ed25519",
+]  # fmt: skip
+LOCKS = ["bun.lock", "pdm.lock", "flake.lock", "npm-shrinkwrap.json", "packages.lock.json"]
+
+
+@pytest.mark.parametrize("name", SECRETS + LOCKS)
+def test_F001_AC5_secret_and_lock_file_names_are_skipped(tmp_path, name):
+    (tmp_path / name).write_text("x\n")
+    (tmp_path / "secrets.py").write_text("x = 1\n")
+    assert [path for path, _ in source_files(tmp_path)] == ["secrets.py"]
+
+
+@pytest.mark.parametrize("header", ["RSA PRIVATE KEY", "OPENSSH PRIVATE KEY", "PRIVATE KEY"])
+def test_F001_AC5_private_keys_are_recognised_by_content(tmp_path, header):
+    (tmp_path / "deploy_key").write_text(f"-----BEGIN {header}-----\nabc\n")
+    (tmp_path / "check.py").write_text(f"if text.startswith('-----BEGIN {header}-----'): pass\n")
+    assert [path for path, _ in source_files(tmp_path)] == ["check.py"]
+
+
+def test_F001_AC5_git_failure_stops_instead_of_exposing_ignored_files(repo):
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    (repo / ".git" / "config").write_text("[broken\n")
+    with pytest.raises(DiscoveryError, match="git could not list"):
+        list(source_files(repo))
+    result = CliRunner().invoke(app, ["chunks", str(repo)])
+    assert result.exit_code == 1
+    assert "git could not list" in result.stderr
+
+
+def test_F001_AC5_missing_git_stops_only_for_git_repositories(repo, monkeypatch):
+    def missing(*_args, **_kwargs):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(discover.subprocess, "run", missing)
+    assert [path for path, _ in source_files(repo)] == [".env.example", "ok.py"]
+    (repo / ".git").mkdir()
+    with pytest.raises(DiscoveryError, match="not installed"):
+        list(source_files(repo))
 
 
 def test_F001_AC5_gitignored_files_are_skipped(repo):

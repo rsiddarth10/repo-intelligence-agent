@@ -47,16 +47,31 @@ def _units(symbols: list[Symbol]) -> list[Symbol]:
     return units
 
 
-def _enclosing(symbols: list[Symbol], line: int) -> Symbol | None:
-    """The innermost symbol containing a line."""
-    inside = [s for s in symbols if s.start <= line <= s.end]
-    return max(inside, key=lambda s: (s.start, -s.end), default=None)
+def _owners(symbols: list[Symbol], line_count: int) -> list[Symbol | None]:
+    """The innermost symbol containing each line; index 0 is unused."""
+    owners: list[Symbol | None] = [None] * (line_count + 1)
+    for symbol in symbols:  # outer symbols come first, so inner ones overwrite them
+        owners[symbol.start : symbol.end + 1] = [symbol] * (symbol.end + 1 - symbol.start)
+    return owners
+
+
+def _split_point(symbols: list[Symbol], first: int, last: int) -> int:
+    """The last line of a part, moved up so it doesn't cut a function that fits in one."""
+    moved = True
+    while moved:
+        moved = False
+        for s in symbols:
+            fits = s.kind in {"function", "method"} and s.end - s.start < MAX_LINES
+            if fits and first < s.start <= last < s.end:
+                last, moved = s.start - 1, True
+    return last
 
 
 def chunk_file(path: str, source: bytes) -> ParsedFile:
     lines = split_lines(source)
     language = language_of(path)
-    symbols = symbols_in(parse(language, source)) if language else []
+    symbols = symbols_in(parse(language, source), source) if language else []
+    owners = _owners(symbols, len(lines))
     chunks: list[Chunk] = []
 
     def add(start: int, end: int, kind: str, name: str) -> None:
@@ -64,17 +79,20 @@ def chunk_file(path: str, source: bytes) -> ParsedFile:
             start += 1
         while end >= start and not lines[end - 1].strip():
             end -= 1
-        for first in range(start, end + 1, MAX_LINES):
-            last = min(first + MAX_LINES - 1, end)
-            text = "\n".join(lines[first - 1 : last])
+        while start <= end:
+            last = min(start + MAX_LINES - 1, end)
+            if last < end:
+                last = _split_point(symbols, start, last)
+            text = "\n".join(lines[start - 1 : last])
             if text.strip():
-                chunks.append(Chunk(path, first, last, kind, name, text))
+                chunks.append(Chunk(path, start, last, kind, name, text))
+            start = last + 1
 
     def add_gap(start: int, end: int) -> None:
         """Lines outside any unit: imports, module code, and the headers of large classes."""
         run_start, owner = start, None
         for line in range(start, end + 1):
-            current = _enclosing(symbols, line)
+            current = owners[line]
             if line == start:
                 owner = current
             elif current != owner:

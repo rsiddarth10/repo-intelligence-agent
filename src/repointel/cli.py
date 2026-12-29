@@ -8,7 +8,7 @@ import typer
 
 from repointel import __version__
 from repointel.chunking import chunk_file
-from repointel.discover import source_files
+from repointel.discover import DiscoveryError, source_files
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
 
@@ -44,7 +44,10 @@ def version() -> None:
 @app.command()
 def chunks(path: RepoPath) -> None:
     """List the chunks a repository is split into."""
-    for relative, source in source_files(_repo_root(path)):
-        for chunk in chunk_file(relative, source).chunks:
-            location = f"{chunk.path}:{chunk.start}-{chunk.end}"
-            typer.echo(f"{location} {chunk.kind} {chunk.name}".rstrip())
+    try:
+        for relative, source in source_files(_repo_root(path)):
+            for chunk in chunk_file(relative, source).chunks:
+                location = f"{chunk.path}:{chunk.start}-{chunk.end}"
+                typer.echo(f"{location} {chunk.kind} {chunk.name}".rstrip())
+    except DiscoveryError as error:
+        raise _fail(str(error)) from error
