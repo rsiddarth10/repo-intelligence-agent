@@ -148,6 +148,8 @@ def search(
     hits = []
     for c in best:
         chunk = index.chunk(c)
+        if chunk is None:
+            continue
         shares = not terms.isdisjoint(words(f"{chunk.name} {chunk.path} {chunk.text}"))
         hits.append(Hit(chunk, scores[c], keyword.get(c), vector.get(c), shares))
     return hits

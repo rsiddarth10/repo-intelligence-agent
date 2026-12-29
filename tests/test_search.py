@@ -312,3 +312,18 @@ def test_F002_AC8_real_model_finds_code_by_meaning(write, monkeypatch):
         query = "check login credentials"
         assert search(idx, query) == []
         assert names(search(idx, query, embedder))[0] == "verify_password"
+
+
+def test_chunk_replaced_while_searching_is_skipped(write):
+    root = write({"a.py": "def alpha(): pass\n", "b.py": "def alpha_two(): pass\n"})
+
+    class EditsMeanwhile(FakeEmbedder):
+        def embed_query(self, text):
+            write({"a.py": "def other(): pass\n"})
+            with Index(root) as second:
+                second.update()
+            return super().embed_query(text)
+
+    with Index(root) as idx:
+        idx.update(FakeEmbedder())
+        assert names(search(idx, "find alpha", EditsMeanwhile())) == ["alpha_two"]
