@@ -1,4 +1,11 @@
 {
   "title": "Index and hybrid search",
-  "status": "spec"
+  "status": "shipped",
+  "approvedSpec": "53c281485207a373",
+  "check": {
+    "passed": true,
+    "fingerprint": "4fb9bf836cbd1eca",
+    "at": "2026-12-29T20:41:05.861Z"
+  },
+  "shippedAt": "2026-12-29T20:46:10.223Z"
 }
