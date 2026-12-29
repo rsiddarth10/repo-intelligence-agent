@@ -1,10 +1,10 @@
 {
   "title": "AST-based code chunking",
-  "status": "building",
+  "status": "ready",
   "approvedSpec": "f02e7a6e48256874",
   "check": {
     "passed": true,
-    "fingerprint": "72a77e982ec0b1c1",
-    "at": "2026-12-29T20:08:14.499Z"
+    "fingerprint": "5e6c5d5786931e22",
+    "at": "2026-12-29T20:24:32.831Z"
   }
 }
