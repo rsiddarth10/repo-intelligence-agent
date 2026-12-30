@@ -4,6 +4,10 @@ import base64
 import os
 import re
 import subprocess
+import sys
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -12,6 +16,11 @@ import httpx2
 
 from repointel.embedding import cache_home
 from repointel.programs import find_program, git_environment
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 API = "https://api.github.com"
 MAX_COMMENTS = 50
@@ -114,6 +123,41 @@ def fetch(repo: Repo, ref: str | None = None, token: str | None = None) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     if ref is not None and (ref.startswith("-") or ":" in ref):
         raise GitHubError(f"{ref} is not a valid branch, tag or commit.")
+    (folder / ".git").mkdir(exist_ok=True)
+    with _only_user(folder / ".git"):
+        _download(repo, ref, token, folder)
+    return folder
+
+
+@contextmanager
+def _only_user(git_folder: Path) -> Iterator[None]:
+    """Let one command at a time change a downloaded copy, and undo what a stopped one left."""
+    with open(git_folder / "repointel", "a+b") as lock:
+        while not _try_lock(lock.fileno()):
+            time.sleep(0.2)
+        # Whoever made these is gone. The system released the lock above when it ended.
+        for pattern in ("*.lock", "objects/pack/tmp_*", "objects/*/tmp_obj_*"):
+            for left in git_folder.glob(pattern):
+                with suppress(OSError):  # git explains it better if one is in the way
+                    left.chmod(0o600)  # Windows doesn't delete read-only files
+                    left.unlink()
+        yield
+
+
+def _try_lock(file: int) -> bool:
+    """Lock an open file until it is closed."""
+    try:
+        if sys.platform == "win32":
+            os.lseek(file, 0, os.SEEK_SET)
+            msvcrt.locking(file, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, PermissionError):
+        return False
+    return True
+
+
+def _download(repo: Repo, ref: str | None, token: str | None, folder: Path) -> None:
     run_git(folder, "init", "--quiet")
 
     def download(wanted: str) -> None:
@@ -133,7 +177,6 @@ def fetch(repo: Repo, ref: str | None = None, token: str | None = None) -> Path:
     # This copy belongs to the program, so nothing of the user's can be lost here.
     run_git(folder, "checkout", "--quiet", "--force", "--detach", "FETCH_HEAD")
     run_git(folder, "clean", "--quiet", "-ffdx")
-    return folder
 
 
 def _is_unknown_ref(message: str) -> bool:

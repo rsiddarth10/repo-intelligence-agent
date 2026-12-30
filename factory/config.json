@@ -5,6 +5,8 @@
     { "name": "lint", "command": ".venv\\Scripts\\python.exe -m ruff check ." },
     { "name": "format", "command": ".venv\\Scripts\\python.exe -m ruff format --check ." },
     { "name": "types", "command": ".venv\\Scripts\\python.exe -m mypy" },
-    { "name": "tests", "command": ".venv\\Scripts\\python.exe -m pytest -n 4 -m \"not live\"" }
+    { "name": "tests", "command": ".venv\\Scripts\\python.exe -m pytest -n 4 -m \"not live\"" },
+    { "name": "web tests", "command": "npm --prefix web test" },
+    { "name": "web build", "command": "npm --prefix web run build && git diff --exit-code --stat -- src/repointel/web" }
   ]
 }

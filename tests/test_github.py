@@ -2,6 +2,7 @@ import base64
 import json
 import subprocess
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import httpx2
@@ -133,6 +134,27 @@ def test_F006_AC2_own_copy_is_restored_and_hooks_do_not_run(upstream, tmp_path):
     assert not ran.exists()
     assert sorted(p.name for p in folder.iterdir()) == [".git", "cart.py", "old.py"]
     assert (folder / "cart.py").read_text().startswith("def total")
+
+
+def test_F008_AC3_a_stopped_download_leaves_nothing_in_the_way(upstream):
+    folder = fetch(REPO)
+    for name in ("index.lock", "shallow.lock", "HEAD.lock"):
+        (folder / ".git" / name).touch()
+    parts = [folder / ".git/objects/pack/tmp_pack_x", folder / ".git/objects/ab/tmp_obj_x"]
+    for part in parts:
+        part.parent.mkdir(exist_ok=True)
+        part.touch()
+        part.chmod(0o444)
+    (folder / "cart.py").unlink()
+    assert (fetch(REPO) / "cart.py").exists()
+    assert not any(part.exists() for part in parts)
+
+
+def test_F008_AC3_downloads_of_the_same_repository_take_turns(upstream):
+    with ThreadPoolExecutor(4) as pool:
+        folders = list(pool.map(lambda _: fetch(REPO), range(4)))
+    assert len(set(folders)) == 1
+    assert (folders[0] / "cart.py").exists()
 
 
 def test_F006_AC2_tags_and_commits(upstream, monkeypatch):
