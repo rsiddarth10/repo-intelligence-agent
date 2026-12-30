@@ -10,7 +10,7 @@ from functools import cached_property
 from pathlib import PurePosixPath
 
 from repointel.parsing import language_of
-from repointel.references import BARE, DEFAULT, EVERY, OWN, WHOLE, enclosing
+from repointel.references import BARE, DEFAULT, EVERY, LOCAL, OWN, WHOLE, enclosing
 
 NODE_MODULES = {
     "assert",
@@ -137,6 +137,8 @@ class Names:
             return self._bare(path, name, scope)
         if access == OWN:
             return self._own(path, name, scope)
+        if access == LOCAL:
+            return {d for d in self._in_file(path).get(name, ()) if d.qualname == holder}
         return self._member(path, holder, name, scope) if holder else None
 
     @cached_property
@@ -263,6 +265,11 @@ class Names:
         if here := self._top_level(file, name):
             fallback = language_of(file) == "python" and self._origins(file, "", name)
             return here | {_ALTERNATIVE} if fallback else here
+        if self.family(file) == "javascript" and (
+            # `module.exports = { total() {} }`
+            here := {d for d in self._in_file(file).get(name, ()) if d.qualname == name}
+        ):
+            return here
         found: set[Definition] = set()
         for module, original in self.bindings.get((file, ""), {}).get(name, ()):
             for target in self._sources(file, module, original)[0] if module else (file,):

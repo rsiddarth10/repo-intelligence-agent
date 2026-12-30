@@ -798,6 +798,71 @@ CASES = {
             "M.java": "class M { int f() {\n int total = s.mapToInt(Item::total).sum(); // LINK\n return total;\n} }\n",
         },
     ),
+    "member of an object literal beside a global": (
+        "fetch",
+        {
+            "w.js": "export default {\n  fetch(req) {\n    return fetch(req); // NAME\n  },\n};\n",
+        },
+    ),
+    "members of exported objects": (
+        "save",
+        {
+            "a.js": "module.exports = { save() {} };\n",
+            "m.js": "const a = require('./a');\na.save(); // LINK\nconst { save } = a;\n",
+        },
+    ),
+    "key in a Java annotation": (
+        "name",
+        {
+            "A.java": 'class A {\n String name() { return n; }\n @Column(name = "u") int x;\n}\n',
+        },
+    ),
+    "name of a function expression": (
+        "total",
+        {
+            "a.js": "exports.total = function total() {};\nconst x = { total: function total() {} };\n",
+        },
+    ),
+    "type parameter in TypeScript": (
+        "Item",
+        {
+            "a.ts": "export class Item {}\n",
+            "m.ts": "import { Item } from './a';\nfunction f<Item>(x: Item): Item { return x; }\n"
+            "let y: Item; // LINK\n",
+        },
+    ),
+    "type parameter in Java": (
+        "Item",
+        {
+            "Item.java": "class Item {}\n",
+            "M.java": "class M {\n <Item> Item f(Item t) { return t; }\n Item y; // LINK\n}\n",
+        },
+    ),
+    "type parameter in Go": (
+        "Item",
+        {
+            "a.go": "package m\n\ntype Item struct{}\n",
+            "m.go": "package m\n\ntype Box[Item any] struct{ x Item }\n\n"
+            "func (b *Box[Item]) Get() Item { return b.x }\n\nvar y Item // LINK\n",
+        },
+    ),
+    "type parameter in Python": (
+        "Item",
+        {
+            "m.py": "class Item: pass\ndef f[Item](x: Item) -> Item: return x\ny: Item  # LINK\n",
+        },
+    ),
+    "quoted types in Python": (
+        "Cart",
+        {
+            "cart.py": "class Cart: pass\n",
+            "m.py": "import cart\nfrom cart import Cart\nfrom typing import *\n"
+            "def f(\n    a: 'Cart',  # LINK\n    b: Optional['cart.Cart'],  # LINK\n"
+            "    c: 'list[Cart] | None',  # LINK\n    d: Literal['Cart'],\n"
+            "    e: 'Literal[\"Cart\"]',\n    f: Annotated[int, 'Cart'],\n"
+            ") -> 'Cart':  # LINK\n    x = 'Cart'\n    return cast('Cart', x)  # LINK\n",
+        },
+    ),
     "result of an outside function": (
         "render",
         {
@@ -824,6 +889,18 @@ def test_F003_AC4_each_use_leads_to_its_own_namesake(graph_of):
     )
     found = {r.line: [d.path for d in r.targets] for r in graph.references("run")}
     assert found == {4: ["a.py"], 5: ["a.py"], 6: ["b.py"]}
+
+
+def test_F003_AC4_function_in_a_callback_is_told_from_an_import(graph_of):
+    graph = graph_of(
+        {
+            "lib.js": "export function render() {}\n",
+            "m.js": "import { render } from './lib';\nrender();\nit('x', () => {\n"
+            "  const render = () => 1;\n  render();\n});\n",
+        }
+    )
+    found = {r.line: {(t.path, t.start) for t in r.targets} for r in graph.references("render")}
+    assert found == {2: {("lib.js", 1)}, 5: {("m.js", 4)}}
 
 
 def test_F003_AC5_graph_follows_edits(write):

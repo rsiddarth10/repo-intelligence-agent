@@ -46,7 +46,7 @@ class Use:
     name: str
     is_call: bool
     scope: str
-    access: str  # BARE, MEMBER, OWN or FIELD
+    access: str  # BARE, MEMBER, OWN, FIELD or LOCAL
     holder: str = ""  # `cart` in `cart.total`, and `Cart` in `Cart().total`, when it is that simple
 
 
@@ -54,6 +54,7 @@ BARE = "bare"  # total
 MEMBER = "member"  # cart.total
 OWN = "own"  # self.total, this.total, or a method called without an object in Java
 FIELD = "field"  # this.total in Java, which is never a method
+LOCAL = "local"  # total, defined in the same block; the holder is its qualified name
 
 IDENTIFIERS = {
     "identifier", "type_identifier", "property_identifier", "field_identifier",
@@ -101,6 +102,11 @@ BLOCKS = {
     "generator_function_declaration", "arrow_function", "method_definition", "method_declaration",
     "constructor_declaration", "func_literal", "lambda_expression",
 }  # fmt: skip
+# Definitions in JavaScript that can only be used in the block they are in.
+BLOCK_DEFINITIONS = {
+    "function_declaration", "generator_function_declaration", "class_declaration",
+    "abstract_class_declaration", "variable_declarator",
+}  # fmt: skip
 # `var` in JavaScript reaches the whole function.
 FUNCTIONS = {
     "function_declaration", "function_expression", "generator_function",
@@ -118,7 +124,7 @@ LABELS = {
     "method_signature": "name", "abstract_method_signature": "name",
     "public_field_definition": "name", "field_definition": "property",
     "field_declaration": "name", "method_elem": "name", "enum_body": "name",
-    "enum_assignment": "name", "enum_constant": "name",
+    "enum_assignment": "name", "enum_constant": "name", "element_value_pair": "key",
 }  # fmt: skip
 # The object and the member of each kind of member access.
 MEMBERS = {
@@ -461,15 +467,71 @@ class _Variables:
     def add(self, scope: str, name: str, begin: int, end: int) -> None:
         self.ranges.setdefault((scope, name), []).append((begin, end))
 
-    def covers(self, scope: str, node: Node) -> bool:
+    def covers(self, scope: str, name: str, position: int) -> bool:
         """Whether a name used here is a variable."""
-        name = node_text(node)
         return any(
-            begin <= node.start_byte < end
+            begin <= position < end
             for outer in [*enclosing(scope), ""]
             if outer == scope or outer not in self.hidden
             for begin, end in self.ranges.get((outer, name), ())
         )
+
+
+def _type_parameters(node: Node) -> list[str]:
+    """`T` and `U` in `class Box<T, U extends Item>` and `func (b *Box[T, U]) Open()`."""
+    names: list[Node] = []
+    if declared := node.child_by_field_name("type_parameters"):
+        several = declared.type in {"type_parameters", "type_parameter_list"}
+        for parameter in declared.named_children:
+            named = parameter.children_by_field_name("name")
+            names += named or _descendants(parameter, "type_identifier")[:1]
+            if not several:  # Python has no node for each one
+                names += _descendants(parameter, "identifier")[:1]
+    if receiver := node.child_by_field_name("receiver"):
+        for arguments in _descendants(receiver, "type_arguments"):
+            names += _descendants(arguments, "type_identifier")
+    return [node_text(name) for name in names]
+
+
+def _quoted_types(node: Node) -> list[Node]:
+    """The strings in a Python annotation that stand for types, as in `Optional["Cart"]`."""
+    found, stack = [], [node]
+    while stack:
+        current = stack.pop()
+        if current.type == "string":
+            found.append(current)
+            continue
+        children = current.named_children
+        if current.type in {"generic_type", "subscript"}:
+            generic = node_text(children[0]).rpartition(".")[2]
+            if generic == "Literal":
+                continue
+            if generic == "Annotated":  # only the first argument is a type
+                inside = children[1].named_children if len(children) == 2 else children[1:]
+                children = inside[:1]
+        stack.extend(children)
+    return found
+
+
+def _cast_to(call: Node) -> list[Node]:
+    """`"Cart"` in `cast("Cart", item)`."""
+    function, arguments = (call.child_by_field_name(f) for f in ("function", "arguments"))
+    if node_text(function).rpartition(".")[2] != "cast" or arguments is None:
+        return []
+    return [a for a in arguments.named_children[:1] if a.type == "string"]
+
+
+def _names_in_string(node: Node) -> list[tuple[str, str]]:
+    """(holder, name) for each name in a quoted type: `cart` and `cart.Item` in "cart.Item"."""
+    content = [node_text(c) for c in node.named_children if c.type == "string_content"]
+    text = re.sub(r"""(['"]).*?\1""", "", "".join(content))
+    if re.search(r"\w\s+\w", text):
+        return []  # prose
+    found = []
+    for path in re.findall(r"[^\W\d]\w*(?:\.\w+)*", text):
+        parts = path.split(".")
+        found += [(".".join(parts[:i]), part) for i, part in enumerate(parts)]
+    return found
 
 
 def _defined_name(node: Node) -> Node | None:
@@ -498,12 +560,26 @@ def extract(
     found: list[tuple[Node, str]] = []
     members: dict[int, tuple[Node | None, str]] = {}
     called: set[int] = set()
+    # Definitions in a block: name -> [(begin, end, qualified name)]
+    local: dict[str, list[tuple[int, int, str]]] = {}
+    annotations: set[int] = set()
+    quoted: list[tuple[Node, str]] = []
+    in_javascript = language in {"javascript", "typescript", "tsx"}
     whole_file = (0, root.end_byte + 1)
     blocks = PYTHON_BLOCKS if language == "python" else BLOCKS
     stack = [(root, "", False, whole_file, whole_file)]
     while stack:
         node, scope, in_import, block, function = stack.pop()
         scope = scopes.get(node.id, scope)
+        if (
+            in_javascript
+            and node.id in scopes
+            and node.type in BLOCK_DEFINITIONS
+            and block != whole_file
+        ):
+            local.setdefault(scope.rpartition(".")[2], []).append((*block, scope))
+        for parameter in _type_parameters(node):
+            variables.add("", parameter, node.start_byte, node.end_byte)
         if node.type in blocks:
             block = (node.start_byte, node.end_byte)
         if node.type in FUNCTIONS:
@@ -540,6 +616,16 @@ def extract(
                         variables.add(scope, node_text(bound), begin, end)
                     else:
                         in_file.append((node_text(bound), begin, end))
+            if node.type in {"function_expression", "generator_function", "class"} and (
+                own_name := node.child_by_field_name("name")
+            ):
+                not_uses.add(own_name.id)  # `exports.total = function total() {}`
+            if language == "python":
+                if node.type == "type" and node.id not in annotations:
+                    annotations.update(inner.id for inner in _descendants(node, "type"))
+                    quoted.extend((string, scope) for string in _quoted_types(node))
+                elif node.type == "call":
+                    quoted.extend((string, scope) for string in _cast_to(node))
             if access := _member_access(language, node):
                 members[access[0].id] = access[1:]
             if (field := LABELS.get(node.type)) and not (
@@ -573,12 +659,24 @@ def extract(
             node.type != "shorthand_property_identifier"
         )
         holder, kind = members.get(node.id, (None, MEMBER if named_member else BARE))
-        if kind == BARE and variables.covers(scope, node):
+        used, position = node_text(node), node.start_byte
+        if kind == BARE and variables.covers(scope, used, position):
             continue  # a variable that happens to share the name
         path = _dotted(holder)
-        held_by = path[0] if path and not variables.covers(scope, path[1]) else ""
-        key = (_line(node), node_text(node), scope, kind, held_by)
+        held_by = ""
+        if path and not variables.covers(scope, node_text(path[1]), path[1].start_byte):
+            held_by = path[0]
+        around = [d for d in local.get(used, ()) if d[0] <= position < d[1]]
+        if kind == BARE and around:
+            kind, held_by = LOCAL, min(around, key=lambda d: d[1] - d[0])[2]
+        key = (_line(node), used, scope, kind, held_by)
         uses[key] = uses.get(key, False) or node.id in called
+    for node, scope in quoted:
+        for held_by, used in _names_in_string(node):
+            first = held_by.partition(".")[0] or used
+            if not variables.covers(scope, first, node.start_byte):
+                key = (_line(node), used, scope, MEMBER if held_by else BARE, held_by)
+                uses.setdefault(key, False)
     found_uses = [
         Use(line, name, call, scope, kind, held_by)
         for (line, name, scope, kind, held_by), call in uses.items()

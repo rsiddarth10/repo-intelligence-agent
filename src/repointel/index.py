@@ -17,7 +17,7 @@ from repointel.graph import Resolver
 from repointel.parsing import Symbol
 
 # Increase when the tables or the way files are chunked change; old indexes are then rebuilt.
-SCHEMA_VERSION = "4"
+SCHEMA_VERSION = "5"
 EMBED_BATCH = 64
 
 SCHEMA = """

@@ -224,7 +224,7 @@ def test_F001_AC1_comment_at_another_indent_belongs_to_the_code_before():
         ("app.get('/', function handler() {});\n", {("handler", "function")}),
         (
             "x({ a() {}, b: () => 1, 'c': function () {}, d: 2 });\n",
-            {("a", "function"), ("b", "function"), ("c", "function")},
+            {("a", "method"), ("b", "method"), ("c", "method")},
         ),
         (
             "class C { constructor() { this.h = () => 1; } }\n",
