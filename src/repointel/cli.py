@@ -1,5 +1,6 @@
 """Command line interface."""
 
+import json
 import sqlite3
 import sys
 from collections.abc import Iterator
@@ -11,10 +12,11 @@ from typing import Annotated
 import typer
 
 from repointel import __version__
-from repointel.agent import Agent, connect, explain_api_error
+from repointel.agent import Agent, Usage, connect, explain_api_error
 from repointel.chunking import chunk_file
 from repointel.discover import DiscoveryError, source_files
 from repointel.embedding import Embedder, LocalEmbedder, ModelUnavailable
+from repointel.evidence import CheckedAnswer, answer
 from repointel.graph import Graph
 from repointel.index import Index, IndexUpdate, default_index_path
 from repointel.search import search as run_search
@@ -186,6 +188,9 @@ class Effort(StrEnum):
 
 EffortOption = Annotated[Effort, typer.Option(help="How much Claude thinks. Higher costs more.")]
 
+JsonOption = Annotated[bool, typer.Option("--json", help="Print the result as JSON.")]
+EXCERPT_LINES = 8
+
 
 @contextmanager
 def _claude_errors() -> Iterator[None]:
@@ -203,17 +208,46 @@ def _step(step: str) -> None:
     typer.echo(f"  {step[:200]}", err=True)
 
 
+def _print_answer(checked: CheckedAnswer, usage: Usage, as_json: bool) -> None:
+    if as_json:
+        evidence = [vars(e.citation) | {"code": e.code} for e in checked.evidence]
+        report = {
+            "answer": checked.text,
+            "evidence": evidence,
+            "problems": checked.problems,
+            "usage": vars(usage),
+        }
+        typer.echo(json.dumps(report, indent=2, ensure_ascii=False))
+        return
+    typer.echo(checked.text)
+    if checked.evidence:
+        typer.echo(
+            "\nEvidence (these lines exist and were read; judge for yourself what they show):"
+        )
+    for item in checked.evidence:
+        lines = item.code.split("\n")
+        typer.echo(f"\n{item.citation}")
+        for number, line in enumerate(lines[:EXCERPT_LINES], item.citation.start):
+            typer.echo(f"  {number:>5}  {line}")
+        if len(lines) > EXCERPT_LINES:
+            typer.echo(f"         ... {len(lines) - EXCERPT_LINES} more lines")
+    if checked.problems:
+        typer.echo("\nNOT VERIFIED:")
+        for problem in checked.problems:
+            typer.echo(f"  {problem}")
+    typer.echo(f"{usage.input_tokens} tokens in, {usage.output_tokens} out", err=True)
+
+
 @app.command()
 def ask(
     path: RepoPath,
     question: Annotated[str, typer.Argument(help="A question about the code.")],
     effort: EffortOption = Effort.medium,
     no_vectors: NoVectors = False,
+    as_json: JsonOption = False,
 ) -> None:
     """Answer a question about the code. Sends the excerpts it reads to the Claude API."""
     with _open_index(path, no_vectors) as (opened, embedder, _), _claude_errors():
         tools = CodeTools(opened, embedder)
         agent = Agent(connect(), tools, effort=effort, on_step=_step)
-        typer.echo(agent.ask(question))
-        used = agent.usage
-        typer.echo(f"{used.input_tokens} tokens in, {used.output_tokens} out", err=True)
+        _print_answer(answer(agent, question), agent.usage, as_json)

@@ -84,7 +84,8 @@ def _limited(rows: list[str], what: str) -> str:
     return "\n".join([*rows[:MAX_ROWS], f"[{len(rows) - MAX_ROWS} more {what} not shown]"])
 
 
-def _short(line: str) -> str:
+def visible(line: str) -> str:
+    """What the model gets to see of a line."""
     if len(line) <= MAX_LINE:
         return line
     return f"{line[:MAX_LINE]} [{len(line) - MAX_LINE} more characters not shown]"
@@ -95,8 +96,8 @@ class CodeTools:
         self.index = index
         self.embedder = embedder
         self.graph = Graph(index.db)
-        # Every line the model has been shown, by file.
-        self.shown: dict[str, set[int]] = defaultdict(set)
+        # Every line the model has been shown, as it was then: path -> line number -> text.
+        self.shown: dict[str, dict[int, str]] = defaultdict(dict)
         self._run: dict[str, Callable[..., str]] = {
             "search_code": self.search_code,
             "find_text": self.find_text,
@@ -124,11 +125,14 @@ class CodeTools:
         source = read_source(self.index.root, path) if self.graph.has_file(path) else None
         if source is None:
             raise ToolError(f"{path} is not an indexed file. Use list_files to see what exists.")
-        return split_lines(source)
+        lines = split_lines(source)
+        # What follows the last line break is not a line.
+        return lines[:-1] if len(lines) > 1 and not lines[-1] else lines
 
     def _numbered(self, path: str, start: int, lines: list[str]) -> str:
-        self.shown[path].update(range(start, start + len(lines)))
-        return "\n".join(f"{number}\t{_short(line)}" for number, line in enumerate(lines, start))
+        seen = {number: visible(line) for number, line in enumerate(lines, start)}
+        self.shown[path].update(seen)
+        return "\n".join(f"{number}\t{line}" for number, line in seen.items())
 
     def search_code(self, query: str) -> str:
         parts = []
@@ -157,8 +161,8 @@ class CodeTools:
             for number, line in enumerate(body.split("\n"), start):
                 if needle in line.lower():
                     if len(rows) < MAX_ROWS:
-                        self.shown[path].add(number)
-                    rows.append(f"{path}:{number}\t{_short(line.strip())}")
+                        self.shown[path][number] = visible(line)
+                    rows.append(f"{path}:{number}\t{visible(line.strip())}")
         return _limited(rows, "matches") or "No matches."
 
     def read_file(self, path: str, start: int, end: int) -> str:

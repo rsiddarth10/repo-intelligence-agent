@@ -1,4 +1,11 @@
 {
   "title": "Evidence-backed answers",
-  "status": "spec"
+  "status": "shipped",
+  "approvedSpec": "b020c4e7aacfc348",
+  "check": {
+    "passed": true,
+    "fingerprint": "40b01aa101a41dd5",
+    "at": "2026-12-30T10:37:40.221Z"
+  },
+  "shippedAt": "2026-12-30T10:50:19.029Z"
 }
