@@ -237,6 +237,237 @@ def test_F003_AC4_namesakes_are_told_apart(graph_of):
     assert found == {"uses_a.py": True, "uses_both.py": False, "unknown.py": False}
 
 
+def linked(graph, symbol):
+    return {(r.path, r.line): r.linked for r in graph.references(symbol)}
+
+
+def test_F003_AC4_methods_with_the_same_name_in_one_file(graph_of):
+    graph = graph_of(
+        {
+            "db.py": "class DB:\n    def save(self): pass\n",
+            "a.py": "from db import DB\nclass A:\n    def save(self):\n        DB().save()\n"
+            "    def twice(self):\n        self.save()\n"
+            "class B:\n    def save(self): pass\n    def run(self):\n        self.save()\n",
+            "c.py": "class C:\n    def save(self): pass\ndef f(x):\n    x.save()\n    save()\n",
+        }
+    )
+    assert linked(graph, "DB.save") == {("a.py", 4): False, ("c.py", 4): False, ("c.py", 5): False}
+    assert linked(graph, "A.save") == {
+        ("a.py", 4): False,
+        ("a.py", 6): True,
+        ("c.py", 4): False,
+        ("c.py", 5): False,
+    }
+    assert linked(graph, "B.save")[("a.py", 10)] is True
+
+
+def test_F003_AC4_imported_function_beside_a_method_of_the_same_name(graph_of):
+    graph = graph_of(
+        {
+            "lib.py": "def total(): pass\n",
+            "cart.py": "from lib import total\nclass Cart:\n    def total(self):\n"
+            "        return total()\n",
+            "attribute.py": "def total(): pass\nclass C:\n    total = 1\n    def f(self):\n"
+            "        return total()\n",
+        }
+    )
+    assert linked(graph, "total")[("cart.py", 4)] is True  # a bare name is never a method
+    assert linked(graph, "Cart.total") == {}
+    assert linked(graph, "total")[("attribute.py", 5)] is True
+
+
+@pytest.mark.parametrize(
+    ("files", "user"),
+    [
+        (
+            {
+                "go.mod": "module m\n",
+                "a/new.go": "package a\nfunc New() {}\n",
+                "b/b.go": "package b\nfunc Other() {}\n",
+                "a/x.go": 'package a\nimport "m/b"\nfunc f() {\n\tNew()\n}\n',
+            },
+            ("a/x.go", 4),
+        ),
+        (
+            {
+                "s/A.java": "package s;\nclass A { static void New() {} }\n",
+                "s/B.java": "package s;\nclass B { void f() {\n A.New(); } }\n",
+            },
+            ("s/B.java", 3),
+        ),
+    ],
+)
+def test_F003_AC4_files_of_one_package_see_each_other(graph_of, files, user):
+    assert linked(graph_of(files), "New") == {user: True}
+
+
+def test_F003_AC1_standard_library_is_not_a_neighbouring_file(graph_of):
+    graph = graph_of(
+        {
+            "pkg/__init__.py": "",
+            "pkg/types.py": "",
+            "pkg/a.py": "import types\n",
+            "scripts/helper.py": "",
+            "scripts/run.py": "import helper\n",
+        }
+    )
+    assert graph.dependencies("pkg/a.py").external == ["types"]
+    assert imports(graph, "scripts/run.py") == ["scripts/helper.py"]
+
+
+def test_F003_AC1_typescript_import_require(graph_of):
+    graph = graph_of({"a.ts": "import b = require('./b');\n", "b.ts": ""})
+    assert imports(graph, "a.ts") == ["b.ts"]
+
+
+def test_F003_AC1_root_folder_and_nested_java_classes(graph_of):
+    graph = graph_of(
+        {
+            "index.js": "",
+            "b.js": "require('.');\n",
+            "test/a.js": "require('..');\n",
+            "test/c.js": "require('../');\n",
+            "com/x/A.java": "package com.x;\npublic class A { public static class In {} }\n",
+            "com/y/B.java": "package com.y;\nimport com.x.A.*;\nclass B {}\n",
+        }
+    )
+    for path in ("b.js", "test/a.js", "test/c.js"):
+        assert imports(graph, path) == ["index.js"]
+    assert imports(graph, "com/y/B.java") == ["com/x/A.java"]
+
+
+LIBRARIES = {
+    "py": {"lib.py": "def total(): pass\n"},
+    "js": {"lib.js": "export function total() {}\n"},
+    "ts": {"lib.ts": "export function total() {}\n"},
+    "go": {"lib.go": "package m\nfunc total() int { return 1 }\n"},
+    "java": {"Lib.java": "class Lib { static void total() {} }\n"},
+}
+
+
+@pytest.mark.parametrize(
+    ("path", "source", "calls"),
+    [
+        ("m.py", "from lib import total\nclass R:\n total: int\n def f(self):\n  total()\n", [5]),
+        ("m.py", "from lib import total\nclass R:\n total = total()\n", [3]),
+        ("m.py", "from lib import total\ndef f(x):\n [total for total in x]\n total()\n", [4]),
+        ("m.js", "function f() {\n const { total } = require('./lib');\n total();\n}\n", [3]),
+        ("m.js", "const { total: t } = require('./lib');\nt();\n", [2]),
+        (
+            "m.js",
+            "async function f() {\n const { total } = await import('./lib.js');\n total();\n}\n",
+            [3],
+        ),
+        ("m.js", "import { total } from './lib';\n{ let total = 1; f(total); }\ntotal();\n", [3]),
+        ("m.go", "package m\nfunc f() int {\n total := total()\n return total\n}\n", [3]),
+        (
+            "m.go",
+            "package m\nfunc f(b bool) int {\n if b { total := 2; _ = total }\n return total()\n}\n",
+            [4],
+        ),
+    ],
+)
+def test_F003_AC3_calls_beside_variables_of_the_same_name(graph_of, path, source, calls):
+    graph = graph_of({**LIBRARIES[path.rpartition(".")[2]], path: source})
+    found = [r for r in graph.references("total") if r.path == path]
+    assert [(r.line, r.is_call, r.linked) for r in found] == [(line, True, True) for line in calls]
+
+
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        ("M.java", "class M { void f(int[] xs) { for (int total : xs) { g(total); } } }\n"),
+        ("M.java", "class M { void f() { run(total -> total + 1); } }\n"),
+        ("M.java", "class M { void f() { run((total, b) -> total + 1); } }\n"),
+        ("M.java", "class M { void f() { try {} catch (Exception total) { g(total); } } }\n"),
+        ("M.java", "class M { void f() { try (R total = o()) { g(total); } } }\n"),
+        ("m.js", "import './lib';\nfunction f({ total = 1 }) { return total; }\n"),
+        ("m.js", "import './lib';\nfunction f({ a: total }) { return total; }\n"),
+        ("m.js", "import './lib';\ntry {} catch (total) { log(total); }\n"),
+        ("m.go", "package m\ntype C struct { total int }\n"),
+        ("m.go", "package m\ntype C interface { total() int }\n"),
+        ("m.ts", "import './lib';\ninterface C { total: number }\n"),
+        ("m.ts", "import './lib';\ntype C = { total: number };\n"),
+        ("m.ts", "import './lib';\nclass C { total = 1; }\n"),
+        ("m.ts", "import './lib';\nenum C { total }\n"),
+        ("m.ts", "import './lib';\nenum C { total = 1 }\n"),
+    ],
+)
+def test_F003_AC3_variables_and_declarations_are_not_uses(graph_of, path, source):
+    graph = graph_of({**LIBRARIES[path.rpartition(".")[2]], path: source})
+    assert graph.references("total") == []
+
+
+def test_F003_AC4_key_of_a_go_literal_is_not_linked_to_a_function(graph_of):
+    graph = graph_of({**LIBRARIES["go"], "m.go": "package m\nvar c = C{total: 1}\n"})
+    assert not any(r.linked for r in graph.references("total"))
+
+
+@pytest.mark.parametrize(
+    ("symbol", "files", "expected"),
+    [
+        ("#total", {"m.js": "class A {\n #total() {}\n f() { this.#total(); }\n}\n"}, [(3, True)]),
+        (
+            "Inner",
+            {
+                "M.java": "class Outer { static class Inner {} }\nclass M { Object a = new Outer.Inner(); }\n"
+            },
+            [(2, True)],
+        ),
+        (
+            "Outer",
+            {
+                "M.java": "class Outer { static class Inner {} }\nclass M { Object a = new Outer.Inner(); }\n"
+            },
+            [(2, False)],
+        ),
+        (
+            "Map",
+            {"m.go": "package m\nfunc Map[T any](x T) {}\nfunc f() { Map[int](1) }\n"},
+            [(3, True)],
+        ),
+        ("total", {"m.js": "function total() {}\nhandlers[total]();\n"}, [(2, False)]),
+    ],
+)
+def test_F003_AC3_calls_are_told_apart_from_other_uses(graph_of, symbol, files, expected):
+    assert [(r.line, r.is_call) for r in graph_of(files).references(symbol)] == expected
+
+
+@pytest.mark.parametrize(
+    ("library", "statement"),
+    [
+        ("export default function draw() {}\n", "import paint from './d';"),
+        ("function draw() {}\nexport default draw;\n", "import { default as paint } from './d';"),
+        ("function draw() {}\nmodule.exports = draw;\n", "const paint = require('./d');"),
+    ],
+)
+def test_F003_AC3_default_exports_are_followed_under_another_name(graph_of, library, statement):
+    graph = graph_of({"d.js": library, "m.js": f"{statement}\npaint();\n"})
+    found = [r for r in graph.references("draw") if r.path == "m.js"]
+    assert [(r.line, r.is_call, r.linked) for r in found] == [(2, True, True)]
+
+
+def test_F003_AC4_inherited_method_called_beside_an_override(graph_of):
+    graph = graph_of(
+        {
+            "base.py": "class Base:\n    def save(self): pass\n",
+            "sub.py": "from base import Base\nclass Sub(Base):\n    def save(self):\n"
+            "        super().save()\ndef go():\n    Base().save()\n",
+        }
+    )
+    expected = {("sub.py", 4): False, ("sub.py", 6): False}
+    assert linked(graph, "Base.save") == expected
+    assert linked(graph, "Sub.save") == expected
+
+
+def test_F003_AC4_refs_command_says_which_definition_is_used(write):
+    files = {f"{n}.py": "def run(): pass\n" for n in "ab"}
+    files |= {f"use_{n}.py": f"from {n} import run\nrun()\n" for n in "ab"}
+    output = CliRunner().invoke(app, ["refs", str(write(files)), "run"]).stdout.splitlines()
+    assert "  use_a.py:2 call of run at a.py:1" in output
+    assert "  use_b.py:2 call of run at b.py:1" in output
+
+
 def test_F003_AC5_graph_follows_edits(write):
     root = write({"a.py": "import b\n"})
     with Index(root) as index:

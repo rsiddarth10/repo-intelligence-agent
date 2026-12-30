@@ -145,7 +145,7 @@ def deps(
     for line, target in found.imports:
         typer.echo(f"  {target} (line {line})")
     for module in found.external:
-        typer.echo(f"  {module} (external)")
+        typer.echo(f"  {module} ({'not found' if module.startswith('.') else 'external'})")
     typer.echo("Used by:")
     for distance, dependent in found.dependents:
         typer.echo(f"  {dependent} ({'direct' if distance == 1 else f'{distance} steps'})")
@@ -168,5 +168,7 @@ def refs(
     typer.echo("Used:")
     for r in references:
         note = "" if r.linked else " (name match only)"
+        if r.linked and len(definitions) > 1:
+            note = " of " + " or ".join(f"{d.qualname} at {d.path}:{d.start}" for d in r.targets)
         where = f" in {r.scope}" if r.scope else ""
         typer.echo(f"  {r.path}:{r.line} {'call' if r.is_call else 'use'}{where}{note}")

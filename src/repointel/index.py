@@ -30,17 +30,21 @@ CREATE TABLE symbols (
 CREATE INDEX symbols_by_path ON symbols (path);
 CREATE INDEX symbols_by_name ON symbols (name);
 CREATE TABLE imports (
-    path TEXT NOT NULL, line INTEGER NOT NULL, module TEXT NOT NULL, names TEXT NOT NULL
+    path TEXT NOT NULL, line INTEGER NOT NULL, module TEXT NOT NULL, names TEXT NOT NULL,
+    local TEXT NOT NULL
 );
 CREATE INDEX imports_by_path ON imports (path);
 CREATE TABLE links (
-    path TEXT NOT NULL, line INTEGER NOT NULL, module TEXT NOT NULL, target TEXT
+    path TEXT NOT NULL, line INTEGER NOT NULL, module TEXT NOT NULL, target TEXT,
+    local TEXT NOT NULL
 );
+-- What a JavaScript module exports by default. `local` above is the name an importer gives it.
+CREATE TABLE defaults (path TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE INDEX links_by_path ON links (path);
 CREATE INDEX links_by_target ON links (target);
 CREATE TABLE uses (
     path TEXT NOT NULL, line INTEGER NOT NULL, name TEXT NOT NULL, is_call INTEGER NOT NULL,
-    scope TEXT NOT NULL
+    scope TEXT NOT NULL, access TEXT NOT NULL
 );
 CREATE INDEX uses_by_path ON uses (path);
 CREATE INDEX uses_by_name ON uses (name);
@@ -163,7 +167,7 @@ class Index:
         self.db.execute(
             "DELETE FROM chunk_words WHERE rowid IN (SELECT id FROM chunks WHERE path = ?)", (path,)
         )
-        for table in ("chunks", "symbols", "imports", "uses", "files"):
+        for table in ("chunks", "symbols", "imports", "uses", "defaults", "files"):
             self.db.execute(f"DELETE FROM {table} WHERE path = ?", (path,))
 
     def _add(self, path: str, sha: str, source: bytes) -> None:
@@ -177,12 +181,14 @@ class Index:
             ],
         )
         self.db.executemany(
-            "INSERT INTO imports VALUES (?, ?, ?, ?)",
-            [(path, i.line, i.module, " ".join(i.names)) for i in parsed.imports],
+            "INSERT INTO imports VALUES (?, ?, ?, ?, ?)",
+            [(path, i.line, i.module, " ".join(i.names), i.default) for i in parsed.imports],
         )
+        if parsed.default_export:
+            self.db.execute("INSERT INTO defaults VALUES (?, ?)", (path, parsed.default_export))
         self.db.executemany(
-            "INSERT INTO uses VALUES (?, ?, ?, ?, ?)",
-            [(path, u.line, u.name, u.is_call, u.scope) for u in parsed.uses],
+            "INSERT INTO uses VALUES (?, ?, ?, ?, ?, ?)",
+            [(path, u.line, u.name, u.is_call, u.scope, u.access) for u in parsed.uses],
         )
         for c in parsed.chunks:
             row = self.db.execute(
@@ -199,11 +205,11 @@ class Index:
         files = {path for (path,) in self.db.execute("SELECT path FROM files")}
         resolver = Resolver(files, self._go_modules(files))
         self.db.execute("DELETE FROM links")
-        for path, line, module, names in self.db.execute("SELECT * FROM imports").fetchall():
+        for path, line, module, names, local in self.db.execute("SELECT * FROM imports").fetchall():
             targets: list[str | None] = [*resolver.resolve(path, module, tuple(names.split()))]
             self.db.executemany(
-                "INSERT INTO links VALUES (?, ?, ?, ?)",
-                [(path, line, module, target) for target in targets or [None]],
+                "INSERT INTO links VALUES (?, ?, ?, ?, ?)",
+                [(path, line, module, target, local) for target in targets or [None]],
             )
 
     def _go_modules(self, files: set[str]) -> dict[str, str]:

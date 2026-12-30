@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 
 from repointel.parsing import language_of
+from repointel.references import BARE, MEMBER, OWN, enclosing
 
 JS_SUFFIXES = (".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
 # TypeScript is imported under the name of the JavaScript it compiles to.
@@ -54,7 +55,10 @@ class Resolver:
             # The top level, `src`, and every folder above the file (and its `src`) can be on Python's path.
             roots = ["", "src"]
             while folder:
-                roots += [folder, posixpath.join(folder, "src")]
+                # Inside a package, `import types` means the standard library, not a neighbour.
+                if posixpath.join(folder, "__init__.py") not in self.files:
+                    roots.append(folder)
+                roots.append(posixpath.join(folder, "src"))
                 folder = posixpath.dirname(folder)
         for root in roots:
             base = posixpath.join(root, *parts)
@@ -74,6 +78,7 @@ class Resolver:
         if not module.startswith("."):
             return []
         base = posixpath.normpath(posixpath.join(posixpath.dirname(path), module))
+        base = "" if base == "." else base  # `require("..")` from a folder at the top
         stem, suffix = posixpath.splitext(base)
         candidates = [base, *(stem + s for s in JS_COMPILED.get(suffix, ()))]
         candidates += [base + s for s in JS_SUFFIXES]
@@ -95,13 +100,15 @@ class Resolver:
     def _java(self, module: str, names: tuple[str, ...]) -> list[str]:
         if names == ("*",):
             suffix = module.replace(".", "/")
-            return [
+            package = [
                 p
                 for folder, paths in self.by_folder.items()
                 if folder == suffix or folder.endswith("/" + suffix)
                 for p in paths
                 if p.endswith(".java")
             ]
+            if package:
+                return package  # otherwise `shop.Cart.*` names the classes nested in Cart
         parts = module.split(".")
         # `import shop.Cart.Item` names a class nested in Cart.java.
         for length in range(len(parts), 0, -1):
@@ -123,13 +130,17 @@ class Definition:
 
 @dataclass(frozen=True)
 class Reference:
-    """A use of a name. `linked` is false when only the name matched."""
+    """A use of a name, with the definitions it leads to: none when only the name matched."""
 
     path: str
     line: int
     scope: str
     is_call: bool
-    linked: bool
+    targets: tuple[Definition, ...]
+
+    @property
+    def linked(self) -> bool:
+        return bool(self.targets)
 
 
 @dataclass(frozen=True)
@@ -194,30 +205,111 @@ class Graph:
     def references(self, symbol: str) -> list[Reference]:
         """Uses of a symbol, leaving out those that clearly belong to a namesake."""
         name = symbol.rpartition(".")[2]
-        wanted = {d.path for d in self.definitions(symbol)}
-        everywhere = {d.path for d in self.definitions(name)}
+        wanted = set(self.definitions(symbol))
+        by_path: dict[str, set[Definition]] = defaultdict(set)
+        for definition in self.definitions(name):
+            by_path[definition.path].add(definition)
+        links = self._visible_files()
+        families = {_family(d.path) for d in wanted}
+        found: dict[tuple[str, int, str], Reference] = {}
+        rows = self.db.execute(
+            "SELECT path, line, scope, is_call, access FROM uses WHERE name = ?"
+            " ORDER BY path, line",
+            (name,),
+        )
+        for path, line, scope, is_call, access in rows:
+            if _family(path) not in families:
+                continue
+            own = by_path.get(path, set())
+            package = own.union(*(ds for p, ds in by_path.items() if _same_package(p, path)))
+            imported = set().union(*(by_path[p] for p in links[path] & by_path.keys()))
+            candidates = _candidates(
+                language_of(path), name, scope, access, own, package, imported - package
+            )
+            # `x.save()` beside an unrelated `save` can still be any class's method.
+            certain = access != MEMBER or not candidates <= package
+            if candidates and certain and not candidates & wanted:
+                continue  # this use belongs to a different definition of the same name
+            targets = candidates if candidates <= wanted else set()
+            _add(found, path, line, scope, is_call, targets)
+        for path, line, scope, is_call, target in self._default_imports(name):
+            if targets := {d for d in by_path[target] & wanted if d.qualname == name}:
+                _add(found, path, line, scope, is_call, targets)
+        return [found[key] for key in sorted(found)]
+
+    def _default_imports(self, name: str) -> list[tuple[str, int, str, int, str]]:
+        """Uses of a default export under the name its importer chose."""
+        return self.db.execute(
+            "SELECT DISTINCT uses.path, uses.line, scope, is_call, target FROM defaults"
+            " JOIN links ON links.target = defaults.path"
+            " JOIN uses ON uses.path = links.path AND uses.name = links.local"
+            " WHERE defaults.name = ?1 AND links.local NOT IN ('', ?1) AND access = ?2",
+            (name, BARE),
+        ).fetchall()
+
+    def _visible_files(self) -> dict[str, set[str]]:
+        """What each file imports, also through files that only pass on their own imports."""
         links: dict[str, set[str]] = defaultdict(set)
         for path, target in self.db.execute("SELECT path, target FROM links WHERE target NOT NULL"):
             links[path].add(target)
         for targets in list(links.values()):
-            # Follow files that only pass on what they import from elsewhere.
             pending = [t for t in targets if PurePosixPath(t).stem in {"__init__", "index"}]
             while pending:
                 passed_on = links.get(pending.pop(), set()) - targets
                 targets |= passed_on
                 pending += [t for t in passed_on if PurePosixPath(t).stem in {"__init__", "index"}]
-        found = []
-        rows = self.db.execute(
-            "SELECT path, line, scope, is_call FROM uses WHERE name = ? ORDER BY path, line",
-            (name,),
-        )
-        families = {_family(path) for path in wanted}
-        for path, line, scope, is_call in rows:
-            if _family(path) not in families:
-                continue
-            visible = {path} & everywhere or links[path] & everywhere
-            if visible and not visible & wanted:
-                continue  # this file sees a different definition of the same name
-            linked = bool(visible) and visible <= wanted
-            found.append(Reference(path, line, scope, bool(is_call), linked))
-        return found
+        return links
+
+
+def _add(
+    found: dict[tuple[str, int, str], Reference],
+    path: str,
+    line: int,
+    scope: str,
+    is_call: int,
+    targets: set[Definition],
+) -> None:
+    """Record a use, merging it with others of the same name on the same line."""
+    if earlier := found.get((path, line, scope)):
+        is_call, targets = is_call or earlier.is_call, targets | {*earlier.targets}
+    ordered = tuple(sorted(targets, key=lambda d: (d.path, d.start)))
+    found[path, line, scope] = Reference(path, line, scope, bool(is_call), ordered)
+
+
+def _same_package(path: str, other: str) -> bool:
+    """Whether the files see each other without an import, as in Go and Java."""
+    return language_of(path) in {"go", "java"} and (
+        posixpath.dirname(path) == posixpath.dirname(other)
+    )
+
+
+def _candidates(
+    language: str | None,
+    name: str,
+    scope: str,
+    access: str,
+    own: set[Definition],
+    package: set[Definition],
+    imported: set[Definition],
+) -> set[Definition]:
+    """The definitions a use can refer to, or none when only the name is known.
+
+    `own` are those in the same file, and `package` adds the files seen without an import.
+    """
+    if access in {BARE, OWN}:
+        # The nearest enclosing definition wins. A bare name never means a method.
+        reachable = {d for d in own if access == OWN or d.kind != "method"}
+        for qualname in [*(f"{outer}.{name}" for outer in enclosing(scope)), name]:
+            if nearest := {d for d in reachable if d.qualname == qualname}:
+                return nearest
+    if access == BARE:
+        # Java imports nested classes by their short name.
+        return {
+            d
+            for d in package | imported
+            if d.qualname == name or (language == "java" and d.kind != "method")
+        }
+    if language in {"python", "go", "java"}:
+        # `x.total` is never a function of the package it is written in.
+        package = {d for d in package if "." in d.qualname}
+    return package | imported

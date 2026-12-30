@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 
 from repointel.parsing import Symbol, iter_definitions, language_of, parse
-from repointel.references import Import, Use, extract
+from repointel.references import Import, Use, default_export, extract
 
 MAX_LINES = 120
 # A class up to this size is more useful whole than cut into its methods.
@@ -30,6 +30,7 @@ class ParsedFile:
     chunks: list[Chunk]
     imports: list[Import] = field(default_factory=list)
     uses: list[Use] = field(default_factory=list)
+    default_export: str = ""
 
 
 def split_lines(source: bytes) -> list[str]:
@@ -76,11 +77,13 @@ def chunk_file(path: str, source: bytes) -> ParsedFile:
     symbols: list[Symbol] = []
     imports: list[Import] = []
     uses: list[Use] = []
+    exported = ""
     if language:
         root = parse(language, source)
         definitions = list(iter_definitions(root, source))
         symbols = [symbol for _, symbol in definitions]
         imports, uses = extract(language, root, definitions)
+        exported = default_export(language, root)
     owners = _owners(symbols, len(lines))
     chunks: list[Chunk] = []
 
@@ -118,7 +121,7 @@ def chunk_file(path: str, source: bytes) -> ParsedFile:
         add(start, unit.end, unit.kind, unit.qualname)
         next_line = max(next_line, unit.end + 1)
     add_gap(next_line, len(lines))
-    return ParsedFile(path, language, symbols, chunks, imports, uses)
+    return ParsedFile(path, language, symbols, chunks, imports, uses, exported)
 
 
 def _label(owner: Symbol | None, language: str | None) -> tuple[str, str]:
