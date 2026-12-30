@@ -17,14 +17,19 @@ from repointel.chunking import chunk_file
 from repointel.discover import DiscoveryError, source_files
 from repointel.embedding import Embedder, LocalEmbedder, ModelUnavailable
 from repointel.evidence import CheckedAnswer, answer
+from repointel.github import GitHub, GitHubError, fetch, find_token, origin, parse_url
 from repointel.graph import Graph
 from repointel.index import Index, IndexUpdate, default_index_path
+from repointel.investigate import investigation_prompt, issue_report
 from repointel.search import search as run_search
 from repointel.tools import CodeTools
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
 
-RepoPath = Annotated[Path, typer.Argument(help="Folder of the repository.")]
+RepoPath = Annotated[str, typer.Argument(help="Folder or GitHub URL of the repository.")]
+RefOption = Annotated[
+    str | None, typer.Option("--ref", help="Branch, tag or commit, for a GitHub URL.")
+]
 
 
 def _fail(message: str) -> typer.Exit:
@@ -32,10 +37,20 @@ def _fail(message: str) -> typer.Exit:
     return typer.Exit(1)
 
 
-def _repo_root(path: Path) -> Path:
-    if not path.is_dir():
-        raise _fail(f"{path} is not a folder.")
-    return path.resolve()
+def _repo_root(path: str, ref: str | None) -> Path:
+    """The local folder for a path or GitHub URL, downloading it if needed."""
+    if Path(path).is_dir():
+        if ref:
+            raise _fail("--ref only works with a GitHub URL. Check out the ref you want instead.")
+        return Path(path).resolve()
+    repo = parse_url(path)
+    if repo is None:
+        raise _fail(f"{path} is not a folder or a GitHub URL (https://github.com/owner/name).")
+    typer.echo(f"Fetching {repo}", err=True)
+    try:
+        return fetch(repo, ref, find_token())
+    except GitHubError as error:
+        raise _fail(str(error)) from error
 
 
 @app.callback()
@@ -54,10 +69,10 @@ def version() -> None:
 
 
 @app.command()
-def chunks(path: RepoPath) -> None:
+def chunks(path: RepoPath, ref: RefOption = None) -> None:
     """List the chunks a repository is split into."""
     try:
-        for relative, source in source_files(_repo_root(path)):
+        for relative, source in source_files(_repo_root(path, ref)):
             for chunk in chunk_file(relative, source).chunks:
                 location = f"{chunk.path}:{chunk.start}-{chunk.end}"
                 typer.echo(f"{location} {chunk.kind} {chunk.name}".rstrip())
@@ -76,10 +91,10 @@ def _progress(done: int, total: int) -> None:
 
 @contextmanager
 def _open_index(
-    path: Path, no_vectors: bool
+    path: str, no_vectors: bool, ref: str | None
 ) -> Iterator[tuple[Index, Embedder | None, IndexUpdate]]:
     """An index that matches the files on disk."""
-    root = _repo_root(path)
+    root = _repo_root(path, ref)
     try:
         embedder = None if no_vectors else LocalEmbedder()
     except ModelUnavailable as error:
@@ -102,9 +117,9 @@ def _open_index(
 
 
 @app.command()
-def index(path: RepoPath, no_vectors: NoVectors = False) -> None:
+def index(path: RepoPath, no_vectors: NoVectors = False, ref: RefOption = None) -> None:
     """Build or update the index of a repository."""
-    with _open_index(path, no_vectors) as (opened, _, update):
+    with _open_index(path, no_vectors, ref) as (opened, _, update):
         typer.echo(
             f"{update.changed} files indexed, {update.removed} removed,"
             f" {update.embedded} chunks embedded"
@@ -118,9 +133,10 @@ def search(
     query: Annotated[str, typer.Argument(help="What to look for.")],
     limit: Annotated[int, typer.Option("--limit", "-n", min=1, max=50)] = 10,
     no_vectors: NoVectors = False,
+    ref: RefOption = None,
 ) -> None:
     """Find code by keyword and meaning."""
-    with _open_index(path, no_vectors) as (opened, embedder, _):
+    with _open_index(path, no_vectors, ref) as (opened, embedder, _):
         hits = run_search(opened, query, embedder, limit)
     if not hits:
         typer.echo("No matches.")
@@ -138,10 +154,11 @@ def search(
 def deps(
     path: RepoPath,
     file: Annotated[str, typer.Argument(help="A file, relative to the repository.")],
+    ref: RefOption = None,
 ) -> None:
     """Show what a file imports and which files depend on it."""
     relative = file.replace("\\", "/").removeprefix("./")
-    with _open_index(path, no_vectors=True) as (opened, _, _):
+    with _open_index(path, True, ref) as (opened, _, _):
         graph = Graph(opened.db)
         if not graph.has_file(relative):
             raise _fail(f"{relative} is not in the index.")
@@ -160,9 +177,10 @@ def deps(
 def refs(
     path: RepoPath,
     symbol: Annotated[str, typer.Argument(help="A name such as total or Cart.total.")],
+    ref: RefOption = None,
 ) -> None:
     """Show where a symbol is defined and used."""
-    with _open_index(path, no_vectors=True) as (opened, _, _):
+    with _open_index(path, True, ref) as (opened, _, _):
         graph = Graph(opened.db)
         definitions, references = graph.definitions(symbol), graph.references(symbol)
     if not definitions:
@@ -244,10 +262,41 @@ def ask(
     question: Annotated[str, typer.Argument(help="A question about the code.")],
     effort: EffortOption = Effort.medium,
     no_vectors: NoVectors = False,
+    ref: RefOption = None,
     as_json: JsonOption = False,
 ) -> None:
     """Answer a question about the code. Sends the excerpts it reads to the Claude API."""
-    with _open_index(path, no_vectors) as (opened, embedder, _), _claude_errors():
+    with _open_index(path, no_vectors, ref) as (opened, embedder, _), _claude_errors():
         tools = CodeTools(opened, embedder)
         agent = Agent(connect(), tools, effort=effort, on_step=_step)
         _print_answer(answer(agent, question), agent.usage, as_json)
+
+
+def _report_from_issue(path: str, number: int) -> str:
+    repo = origin(Path(path)) if Path(path).is_dir() else parse_url(path)
+    if repo is None:
+        raise _fail("--issue needs a GitHub URL, or a folder whose origin is on GitHub.")
+    try:
+        return issue_report(GitHub(find_token()).issue(repo, number))
+    except GitHubError as error:
+        raise _fail(str(error)) from error
+
+
+@app.command()
+def investigate(
+    path: RepoPath,
+    bug: Annotated[str | None, typer.Argument(help="What goes wrong, or use --issue.")] = None,
+    issue: Annotated[int | None, typer.Option(min=1, help="A GitHub issue number.")] = None,
+    effort: EffortOption = Effort.high,
+    no_vectors: NoVectors = False,
+    ref: RefOption = None,
+    as_json: JsonOption = False,
+) -> None:
+    """Find the root cause of a bug. Sends the excerpts it reads to the Claude API."""
+    if (issue is None) == (not (bug or "").strip()):
+        raise _fail("Describe the bug or give --issue, one of the two.")
+    report = _report_from_issue(path, issue) if issue is not None else bug or ""
+    with _open_index(path, no_vectors, ref) as (opened, embedder, _), _claude_errors():
+        agent = Agent(connect(), CodeTools(opened, embedder), effort=effort, on_step=_step)
+        checked = answer(agent, investigation_prompt(report))
+        _print_answer(checked, agent.usage, as_json)
