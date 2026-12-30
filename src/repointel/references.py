@@ -1,6 +1,7 @@
 """Extract imports and uses of names from a syntax tree."""
 
-from dataclasses import dataclass, replace
+import re
+from dataclasses import dataclass
 
 from tree_sitter import Node
 
@@ -9,15 +10,30 @@ from repointel.parsing import Symbol, node_text
 
 @dataclass(frozen=True)
 class Import:
-    """One imported module as written. `names` are the things taken from it.
-
-    `default` is the name the file gives to a JavaScript module's default export.
-    """
+    """One imported module as written. `names` are the things taken from it."""
 
     line: int
     module: str
     names: tuple[str, ...] = ()
-    default: str = ""
+
+
+@dataclass(frozen=True)
+class Binding:
+    """A name that stands for something defined elsewhere.
+
+    `original` is its name in `module`: `WHOLE` for the module itself, `DEFAULT` for what a
+    JavaScript module exports by default. A `local` of `EVERY` takes over all names, as in
+    `from m import *`. Without a module, the file exports its own `original` as `local`.
+    """
+
+    local: str
+    module: str
+    original: str
+
+
+WHOLE = ""
+DEFAULT = "default"
+EVERY = "*"
 
 
 @dataclass(frozen=True)
@@ -28,12 +44,14 @@ class Use:
     name: str
     is_call: bool
     scope: str
-    access: str  # BARE, MEMBER or OWN
+    access: str  # BARE, MEMBER, OWN or FIELD
+    holder: str = ""  # `cart` in `cart.total`, and `Cart` in `Cart().total`, when it is that simple
 
 
 BARE = "bare"  # total
 MEMBER = "member"  # cart.total
 OWN = "own"  # self.total, this.total, or a method called without an object in Java
+FIELD = "field"  # this.total in Java, which is never a method
 
 IDENTIFIERS = {
     "identifier", "type_identifier", "property_identifier", "field_identifier",
@@ -50,6 +68,7 @@ IMPORTS = {
 BINDINGS = {
     "default_parameter": "name", "typed_default_parameter": "name", "formal_parameter": "name",
     "parameter_declaration": "name", "variable_declarator": "name", "var_spec": "name",
+    "const_spec": "name",
     "required_parameter": "pattern", "optional_parameter": "pattern", "assignment": "left",
     "for_statement": "left", "for_in_clause": "left", "for_in_statement": "left",
     "short_var_declaration": "left", "range_clause": "left", "arrow_function": "parameter",
@@ -58,6 +77,7 @@ BINDINGS = {
     "catch_formal_parameter": "name", "resource": "name", "instanceof_expression": "name",
     "type_switch_statement": "alias",
 }  # fmt: skip
+LATE_BINDINGS = {"short_var_declaration", "var_spec", "const_spec"}
 PARAMETER_LISTS = {"parameters", "formal_parameters", "lambda_parameters"}
 PATTERNS = {
     "pattern_list", "tuple_pattern", "list_pattern", "list_splat_pattern", "expression_list",
@@ -78,6 +98,11 @@ BLOCKS = {
     "function_declaration", "function_expression", "generator_function",
     "generator_function_declaration", "arrow_function", "method_definition", "method_declaration",
     "constructor_declaration", "func_literal", "lambda_expression",
+}  # fmt: skip
+# `var` in JavaScript reaches the whole function.
+FUNCTIONS = {
+    "function_declaration", "function_expression", "generator_function",
+    "generator_function_declaration", "arrow_function", "method_definition",
 }  # fmt: skip
 # In Python only these do; everything else lasts for the whole function.
 PYTHON_BLOCKS = {
@@ -111,33 +136,52 @@ def _string(node: Node | None) -> str:
     return node_text(node).strip("\"'`")
 
 
-def _python_import(node: Node) -> list[Import]:
+def _python_import(node: Node) -> tuple[list[Import], list[Binding]]:
+    imports, bindings = [], []
+    items = []
+    for item in node.children_by_field_name("name"):
+        target = item.child_by_field_name("name") if item.type == "aliased_import" else item
+        items.append((node_text(item.child_by_field_name("alias")), node_text(target)))
     if node.type == "import_from_statement":
-        module_node = node.child_by_field_name("module_name")
-        names = []
-        for item in node.children_by_field_name("name"):
-            target = item.child_by_field_name("name") if item.type == "aliased_import" else item
-            names.append(node_text(target))
-        return [Import(_line(node), node_text(module_node), tuple(names))]
-    if node.type == "import_statement":
-        found = []
-        for item in node.children_by_field_name("name"):
-            target = item.child_by_field_name("name") if item.type == "aliased_import" else item
-            found.append(Import(_line(node), node_text(target)))
-        return found
-    return []
+        module = node_text(node.child_by_field_name("module_name"))
+        imports.append(Import(_line(node), module, tuple(name for _, name in items)))
+        bindings = [Binding(alias or name, module, name) for alias, name in items]
+        if any(child.type == "wildcard_import" for child in node.named_children):
+            bindings.append(Binding(EVERY, module, EVERY))
+    elif node.type == "import_statement":
+        for alias, name in items:
+            imports.append(Import(_line(node), name))
+            bindings.append(Binding(alias or name, name, WHOLE))
+    return imports, bindings
 
 
-def _java_import(node: Node) -> list[Import]:
+def _java_import(node: Node) -> tuple[list[Import], list[Binding]]:
     path = next((c for c in node.named_children if "identifier" in c.type), None)
     if path is None:
-        return []
+        return [], []
     wildcard = any(c.type == "asterisk" for c in node.named_children)
     static = any(c.type == "static" for c in node.children)
     module = node_text(path)
+    name = EVERY if wildcard else module.rpartition(".")[2]
     if static and not wildcard:
         module = module.rpartition(".")[0]  # drop the member, keep the class
-    return [Import(_line(node), module, ("*",) if wildcard and not static else ())]
+    names = (EVERY,) if wildcard and not static else ()
+    return [Import(_line(node), module, names)], [Binding(name, module, name)]
+
+
+def _go_import(node: Node) -> tuple[list[Import], list[Binding]]:
+    imports, bindings = [], []
+    for spec in _descendants(node, "import_spec"):
+        module = _string(spec.child_by_field_name("path"))
+        imports.append(Import(_line(spec), module))
+        # `ex.com/yaml/v3` and `ex.com/yaml.v3` are both called yaml.
+        usual = re.sub(r"[/.]v\d+$", "", module).rpartition("/")[2]
+        alias = node_text(spec.child_by_field_name("name")) or usual
+        if alias == ".":
+            bindings.append(Binding(EVERY, module, EVERY))
+        elif alias != "_":
+            bindings.append(Binding(alias, module, WHOLE))
+    return imports, bindings
 
 
 def _descendants(node: Node, kind: str) -> list[Node]:
@@ -150,64 +194,123 @@ def _descendants(node: Node, kind: str) -> list[Node]:
     return found
 
 
-def _imports_at(language: str, node: Node) -> list[Import]:
+def _imports_at(language: str, node: Node) -> tuple[list[Import], list[Binding]]:
     if language == "python":
-        return _python_import(node) if node.type in IMPORTS else []
-    if language == "java":
-        return _java_import(node) if node.type == "import_declaration" else []
-    if language == "go":
+        return _python_import(node) if node.type in IMPORTS else ([], [])
+    if language in {"java", "go"}:
         if node.type != "import_declaration":
-            return []
-        return [
-            Import(_line(spec), _string(spec.child_by_field_name("path")))
-            for spec in _descendants(node, "import_spec")
-        ]
+            return [], []
+        return _java_import(node) if language == "java" else _go_import(node)
     if node.type in {"import_statement", "export_statement", "import_require_clause"}:
-        source = node.child_by_field_name("source")
-        return [Import(_line(node), _string(source), (), _default_import(node))] if source else []
-    if node.type == "call_expression":
-        callee = node_text(node.child_by_field_name("function"))
-        arguments = node.child_by_field_name("arguments")
-        if callee in {"require", "import"} and arguments and arguments.named_child_count == 1:
-            argument = arguments.named_children[0]
-            if argument.type == "string":
-                return [Import(_line(node), _string(argument))]
+        if source := node.child_by_field_name("source"):
+            module = _string(source)
+            return [Import(_line(node), module)], _module_names(node, module)
+    elif node.type == "call_expression":
+        if module := _required(node):
+            return [Import(_line(node), module)], []
+    elif node.type == "variable_declarator":
+        return [], _required_names(node)
+    return [], []
+
+
+def _required(node: Node | None) -> str:
+    """`./d` for `require("./d")`, `import("./d")` and `await import("./d")`."""
+    if node is not None and node.type == "await_expression":
+        node = node.named_children[0]
+    if node is None or node.type != "call_expression":
+        return ""
+    arguments = node.child_by_field_name("arguments")
+    if (
+        node_text(node.child_by_field_name("function")) not in {"require", "import"}
+        or not arguments
+    ):
+        return ""
+    given = [a for a in arguments.named_children if a.type != "comment"]
+    return _string(given[0]) if given and given[0].type == "string" else ""
+
+
+def _required_names(node: Node) -> list[Binding]:
+    """What `const { total: t } = require("./cart")` and its variants introduce."""
+    pattern, value = node.child_by_field_name("name"), node.child_by_field_name("value")
+    if pattern is None or value is None:
+        return []
+    if module := _required(value):
+        if pattern.type == "identifier":
+            return [Binding(node_text(pattern), module, DEFAULT)]
+        if pattern.type == "object_pattern":
+            return [Binding(node_text(n), module, node_text(k)) for n, k in _members_of(pattern)]
+    elif module := _required(value.child_by_field_name("object")):
+        member = node_text(value.child_by_field_name("property"))
+        return [Binding(node_text(pattern), module, member)] if member else []
     return []
 
 
-def _default_import(node: Node) -> str:
-    """`paint` in `import paint from "./d"` and `import { default as paint } from "./d"`."""
-    for clause in node.named_children:
-        if clause.type == "identifier":  # import paint = require("./d")
-            return node_text(clause)
-        for child in clause.named_children if clause.type == "import_clause" else ():
-            if child.type == "identifier":
-                return node_text(child)
-            for item in child.named_children if child.type == "named_imports" else ():
-                alias = item.child_by_field_name("alias")
-                original = item.child_by_field_name("name")
-                if alias and (original is None or node_text(original) == "default"):
-                    return node_text(alias)
-    return ""
+def _members_of(pattern: Node) -> list[tuple[Node, Node]]:
+    """(local, original) for each name in `{ total: t }`."""
+    found = []
+    for item in pattern.named_children:
+        names = _plain_names(item)
+        key = item.child_by_field_name("key") or (names[0] if names else None)
+        found += [(name, key) for name in names[:1] if key is not None]
+    return found
 
 
-def default_export(language: str, root: Node) -> str:
-    """The name of what a JavaScript module exports by default, if it has one."""
+def _module_names(node: Node, module: str) -> list[Binding]:
+    """What an import, or an export from another module, introduces."""
+    found = []
+    clauses = [c for c in node.named_children if c.type != "string"]
+    if node.type == "export_statement" and not clauses:
+        return [Binding(EVERY, module, EVERY)]
+    while clauses:
+        clause = clauses.pop()
+        if clause.type == "identifier":
+            found.append(Binding(node_text(clause), module, DEFAULT))
+        elif clause.type in {"namespace_import", "namespace_export"}:
+            found.append(Binding(node_text(clause.named_children[0]), module, WHOLE))
+        elif clause.type in {"import_specifier", "export_specifier"}:
+            name, alias = _specifier(clause)
+            found.append(Binding(alias, module, name))
+        else:
+            clauses.extend(clause.named_children)
+    return found
+
+
+def _specifier(node: Node) -> tuple[str, str]:
+    """(name, alias) of `total as t`. The keyword `default` can stand for either."""
+    names = [node_text(c) for c in node.children if c.type not in {"as", "type", "typeof"}]
+    return names[0], names[-1]
+
+
+def _exports(language: str, root: Node) -> list[Binding]:
+    """The names a JavaScript module gives to what it exports, when they differ."""
     if language not in {"javascript", "typescript", "tsx"}:
-        return ""
+        return []
+    found = []
     for node in root.named_children:
         exported = None
-        if node.type == "export_statement" and any(c.type == "default" for c in node.children):
-            exported = node.child_by_field_name("declaration") or node.child_by_field_name("value")
+        if node.type == "export_statement" and node.child_by_field_name("source") is None:
+            if any(c.type == "default" for c in node.children):
+                exported = node.child_by_field_name("declaration") or node.child_by_field_name(
+                    "value"
+                )
+            for item in _descendants(node, "export_specifier"):
+                name, alias = _specifier(item)
+                if name != alias:
+                    found.append(Binding(alias, "", name))
         elif node.type == "expression_statement" and node.named_children:
             assignment = node.named_children[0]
             if node_text(assignment.child_by_field_name("left")) == "module.exports":
                 exported = assignment.child_by_field_name("right")
+                if module := _required(exported):
+                    found.append(Binding(DEFAULT, module, DEFAULT))
+                    found.append(Binding(EVERY, module, EVERY))
         if exported is not None:
-            if exported.type == "identifier":
-                return node_text(exported)
-            return node_text(exported.child_by_field_name("name"))
-    return ""
+            named = (
+                exported if exported.type == "identifier" else exported.child_by_field_name("name")
+            )
+            if named is not None:
+                found.append(Binding(DEFAULT, "", node_text(named)))
+    return found
 
 
 def _callee_name(call: Node) -> Node | None:
@@ -243,15 +346,6 @@ def enclosing(scope: str) -> list[str]:
     return [".".join(parts[:n]) for n in range(len(parts), 0, -1)]
 
 
-def _alias(node: Node) -> tuple[str, str] | None:
-    """(local name, original name) for `import total as t` in any of its forms."""
-    if node.type in {"aliased_import", "import_specifier"}:
-        local, original = node.child_by_field_name("alias"), node.child_by_field_name("name")
-        if local and original and node_text(original) != "default":
-            return node_text(local), node_text(original).rpartition(".")[2]
-    return None
-
-
 def _plain_names(node: Node | None) -> list[Node]:
     """The variables bound by a target such as `a` or `a, (b, c)`, but not `a.b` or `a[0]`."""
     if node is None:
@@ -276,133 +370,172 @@ def _bound_names(node: Node) -> list[Node]:
     return []
 
 
-def _member_access(language: str, node: Node) -> tuple[Node, str] | None:
-    """The member a node refers to, and whether it is on the object the code belongs to."""
+def _member_access(language: str, node: Node) -> tuple[Node, Node | None, str] | None:
+    """(member, object, access) for a node that refers to a member of something."""
     if node.type == "scoped_type_identifier":
-        return node.named_children[-1], MEMBER
+        return node.named_children[-1], node.named_children[0], MEMBER
     if node.type == "literal_element" and node.named_children:  # `Cart{Total: 1}` in Go
         key = node.named_children[0]
-        return (key, MEMBER) if key.type == "identifier" else None
+        return (key, None, MEMBER) if key.type == "identifier" else None
     if node.type not in MEMBERS:
         return None
     holder, member = (node.child_by_field_name(field) for field in MEMBERS[node.type])
     if member is None:
         return None
-    if holder is None:
-        return member, OWN
-    in_own_object = language != "go" and node_text(holder) in SELF
-    return member, OWN if in_own_object else MEMBER
+    if node.type == "field_access":
+        return member, holder, FIELD
+    if holder is None or (language != "go" and node_text(holder) in SELF):
+        return member, None, OWN
+    return member, holder, MEMBER
 
 
-def _required(language: str, node: Node) -> tuple[Node, list[Import]] | None:
-    """What `const paint = require("./d")` or `const { total } = await import("./d")` binds."""
-    if node.type != "variable_declarator":
+def _dotted(node: Node | None) -> tuple[str, Node] | None:
+    """(`a.Cart`, node of `a`) for `a.Cart`, `a.Cart()` and `new a.Cart()`."""
+    if node is None:
         return None
-    pattern, value = node.child_by_field_name("name"), node.child_by_field_name("value")
-    if value is not None and value.type == "await_expression":
-        value = value.named_children[0]
-    if pattern is None or value is None or pattern.type not in {"identifier", "object_pattern"}:
-        return None
-    found = _imports_at(language, value)
-    return (pattern, found) if found else None
+    if node.type == "parenthesized_expression" and node.named_child_count == 1:
+        return _dotted(node.named_children[0])
+    if node.type in CALLS and node.type != "method_invocation":
+        return _dotted(
+            node.child_by_field_name("function")
+            or node.child_by_field_name("constructor")
+            or node.child_by_field_name("type")
+        )
+    if node.type in {"identifier", "type_identifier", "package_identifier"}:
+        return node_text(node), node
+    if node.type in MEMBERS and node.type != "method_invocation":
+        holder, member = (node.child_by_field_name(field) for field in MEMBERS[node.type])
+        if member is not None and (outer := _dotted(holder)):
+            return f"{outer[0]}.{node_text(member)}", outer[1]
+    return None
 
 
-def _imported_members(pattern: Node) -> list[tuple[Node, Node]]:
-    """(local, original) for each name in `{ total: t }`."""
-    found = []
-    for item in pattern.named_children:
-        names = _plain_names(item)
-        key = item.child_by_field_name("key") or (names[0] if names else None)
-        found += [(name, key) for name in names[:1] if key is not None]
-    return found
+class _Variables:
+    """The variables of a file, with the part of it (in bytes) where each one applies."""
+
+    def __init__(self, hidden: set[str]) -> None:
+        self.hidden = hidden  # classes whose names the functions inside don't see
+        self.ranges: dict[tuple[str, str], list[tuple[int, int]]] = {}
+
+    def add(self, scope: str, name: str, begin: int, end: int) -> None:
+        self.ranges.setdefault((scope, name), []).append((begin, end))
+
+    def covers(self, scope: str, node: Node) -> bool:
+        """Whether a name used here is a variable."""
+        name = node_text(node)
+        return any(
+            begin <= node.start_byte < end
+            for outer in [*enclosing(scope), ""]
+            if outer == scope or outer not in self.hidden
+            for begin, end in self.ranges.get((outer, name), ())
+        )
+
+
+def _defined_name(node: Node) -> Node | None:
+    assigned = node.child_by_field_name("left")
+    return (
+        node.child_by_field_name("name")
+        or node.child_by_field_name("property")
+        or node.child_by_field_name("key")
+        or (assigned.child_by_field_name("property") or assigned if assigned else None)
+    )
 
 
 def extract(
     language: str, root: Node, definitions: list[tuple[Node, Symbol]]
-) -> tuple[list[Import], list[Use]]:
-    scopes: dict[int, str] = {}
+) -> tuple[list[Import], list[Use], list[Binding]]:
+    scopes = {node.id: symbol.qualname for node, symbol in definitions}
+    # Names being defined, and keys and labels.
+    not_uses = {name.id for node, _ in definitions if (name := _defined_name(node)) is not None}
     # Python's methods don't see the names in the body of their class.
-    hidden = {s.qualname for _, s in definitions if language == "python" and s.kind == "class"}
-    not_uses: set[int] = set()  # names being defined, and keys and labels
-    for node, symbol in definitions:
-        scopes[node.id] = symbol.qualname
-        assigned = node.child_by_field_name("left")
-        name = (
-            node.child_by_field_name("name")
-            or node.child_by_field_name("property")
-            or node.child_by_field_name("key")
-            or (assigned.child_by_field_name("property") or assigned if assigned else None)
-        )
-        if name is not None:
-            not_uses.add(name.id)
+    variables = _Variables(
+        {s.qualname for _, s in definitions if language == "python" and s.kind == "class"}
+    )
     imports: list[Import] = []
-    aliases: dict[str, str] = {}
-    # Variables of each function, with the part of the file (in bytes) where each one applies.
-    local: dict[str, dict[str, list[tuple[int, int]]]] = {}
+    bindings = _exports(language, root)
+    in_file: list[tuple[str, int, int]] = []  # variables outside any function
     found: list[tuple[Node, str]] = []
-    members: dict[int, str] = {}  # how `total` is reached in `cart.total`
+    members: dict[int, tuple[Node | None, str]] = {}
     called: set[int] = set()
-    everywhere = (0, root.end_byte + 1)
+    whole_file = (0, root.end_byte + 1)
     blocks = PYTHON_BLOCKS if language == "python" else BLOCKS
-    stack = [(root, "", False, everywhere)]
+    stack = [(root, "", False, whole_file, whole_file)]
     while stack:
-        node, scope, in_import, block = stack.pop()
+        node, scope, in_import, block, function = stack.pop()
         scope = scopes.get(node.id, scope)
         if node.type in blocks:
             block = (node.start_byte, node.end_byte)
-        elif node.type in {"variable_declaration", "function_definition"}:
-            block = everywhere  # `var` ignores blocks, and so does a Python function
-        imports.extend(i for i in _imports_at(language, node) if i.module)
-        required = _required(language, node)
-        in_import = in_import or node.type in IMPORTS
-        if in_import:  # names in an import are not uses
-            if alias := _alias(node):
-                aliases[alias[0]] = alias[1]
+        if node.type in FUNCTIONS:
+            function = block
+        elif node.type == "variable_declaration":
+            block = function
+        elif node.type == "function_definition" and (body := node.child_by_field_name("body")):
+            block = (body.start_byte, node.end_byte)  # default values are evaluated outside
+        imported, introduced = _imports_at(language, node)
+        imports.extend(i for i in imported if i.module)
+        bindings.extend(introduced)
+        if (
+            in_import
+            or node.type in IMPORTS
+            or (node.type == "export_statement" and node.child_by_field_name("source"))
+        ):
+            in_import = True  # names in an import are not uses
         else:
-            if required:
-                pattern, (module, *_) = required
-                if pattern.type == "identifier":
-                    not_uses.add(pattern.id)
-                    imports.append(replace(module, default=node_text(pattern)))
-                for name_node, original in _imported_members(pattern):
-                    aliases[node_text(name_node)] = node_text(original)
-                    not_uses.update((name_node.id, original.id))
-            elif (scope or block != everywhere) and node.id not in scopes:
+            if node.type == "variable_declarator" and introduced:
+                pattern = node.child_by_field_name("name")
+                named = _members_of(pattern) if pattern else []
+                not_uses.update(n.id for pair in named for n in pair)
+                not_uses.update([pattern.id] if pattern else [])
+                value = node.child_by_field_name("value")
+                if value and (member := value.child_by_field_name("property")):
+                    not_uses.add(member.id)  # `const t = require("./cart").total`
+            elif node.id not in scopes:
                 begin, end = block
-                if node.type in {"short_var_declaration", "var_spec"} or scope in hidden:
+                if node.type in LATE_BINDINGS or scope in variables.hidden:
                     begin = node.end_byte  # `total := total()` still calls the outer one
                 for bound in _bound_names(node):
-                    ranges = local.setdefault(scope, {}).setdefault(node_text(bound), [])
-                    ranges.append((begin, end))
                     not_uses.add(bound.id)
+                    if scope or block != whole_file:
+                        variables.add(scope, node_text(bound), begin, end)
+                    else:
+                        in_file.append((node_text(bound), begin, end))
             if access := _member_access(language, node):
-                members[access[0].id] = access[1]
+                members[access[0].id] = access[1:]
             if field := LABELS.get(node.type):
                 not_uses.update(label.id for label in node.children_by_field_name(field))
             elif node.type == "jsx_attribute":
                 not_uses.add(node.named_children[0].id)
+            elif node.type == "export_specifier" and node.child_by_field_name("alias"):
+                not_uses.add(node.named_children[-1].id)
             if node.type in CALLS and (callee := _callee_name(node)) is not None:
                 called.add(callee.id)
             elif node.type in IDENTIFIERS and node.id not in not_uses:
                 found.append((node, scope))
-        stack.extend((child, scope, in_import, block) for child in reversed(node.named_children))
+        stack.extend(
+            (child, scope, in_import, block, function) for child in reversed(node.named_children)
+        )
+    # `run = traced(run)` and `try: from x import y; except ImportError: y = None` keep their
+    # meaning; any other variable of the file hides what other files define.
+    known = {s.qualname for _, s in definitions} | {b.local for b in bindings if b.module}
+    for variable, begin, end in in_file:
+        if variable not in known:
+            variables.add("", variable, begin, end)
 
-    uses: dict[tuple[int, str, str, str], bool] = {}
+    uses: dict[tuple[int, str, str, str, str], bool] = {}
     for node, scope in found:
-        name_text = node_text(node)
         # Keys of object patterns and fields of literals name members too.
         named_member = node.type.endswith(("property_identifier", "field_identifier")) and (
             node.type != "shorthand_property_identifier"
         )
-        access_kind = members.get(node.id, MEMBER if named_member else BARE)
-        if access_kind == BARE:
-            chain = [o for o in [*enclosing(scope), ""] if o == scope or o not in hidden]
-            ranges = [r for o in chain for r in local.get(o, {}).get(name_text, ())]
-            if any(begin <= node.start_byte < end for begin, end in ranges):
-                continue  # a variable that happens to share the name
-            name_text = aliases.get(name_text, name_text)
-        key = (_line(node), name_text, scope, access_kind)
+        holder, kind = members.get(node.id, (None, MEMBER if named_member else BARE))
+        if kind == BARE and variables.covers(scope, node):
+            continue  # a variable that happens to share the name
+        path = _dotted(holder)
+        held_by = path[0] if path and not variables.covers(scope, path[1]) else ""
+        key = (_line(node), node_text(node), scope, kind, held_by)
         uses[key] = uses.get(key, False) or node.id in called
-    return imports, [
-        Use(line, name, call, scope, access) for (line, name, scope, access), call in uses.items()
+    found_uses = [
+        Use(line, name, call, scope, kind, held_by)
+        for (line, name, scope, kind, held_by), call in uses.items()
     ]
+    return imports, found_uses, list(dict.fromkeys(bindings))

@@ -234,7 +234,7 @@ def test_F003_AC4_namesakes_are_told_apart(graph_of):
         }
     )
     found = {r.path: r.linked for r in graph.references("A.save")}
-    assert found == {"uses_a.py": True, "uses_both.py": False, "unknown.py": False}
+    assert found == {"uses_a.py": True, "uses_both.py": True, "unknown.py": False}
 
 
 def linked(graph, symbol):
@@ -251,9 +251,8 @@ def test_F003_AC4_methods_with_the_same_name_in_one_file(graph_of):
             "c.py": "class C:\n    def save(self): pass\ndef f(x):\n    x.save()\n    save()\n",
         }
     )
-    assert linked(graph, "DB.save") == {("a.py", 4): False, ("c.py", 4): False, ("c.py", 5): False}
+    assert linked(graph, "DB.save") == {("a.py", 4): True, ("c.py", 4): False, ("c.py", 5): False}
     assert linked(graph, "A.save") == {
-        ("a.py", 4): False,
         ("a.py", 6): True,
         ("c.py", 4): False,
         ("c.py", 5): False,
@@ -455,9 +454,8 @@ def test_F003_AC4_inherited_method_called_beside_an_override(graph_of):
             "        super().save()\ndef go():\n    Base().save()\n",
         }
     )
-    expected = {("sub.py", 4): False, ("sub.py", 6): False}
-    assert linked(graph, "Base.save") == expected
-    assert linked(graph, "Sub.save") == expected
+    assert linked(graph, "Base.save") == {("sub.py", 4): False, ("sub.py", 6): True}
+    assert linked(graph, "Sub.save") == {("sub.py", 4): False}
 
 
 def test_F003_AC4_refs_command_says_which_definition_is_used(write):
@@ -466,6 +464,211 @@ def test_F003_AC4_refs_command_says_which_definition_is_used(write):
     output = CliRunner().invoke(app, ["refs", str(write(files)), "run"]).stdout.splitlines()
     assert "  use_a.py:2 call of run at a.py:1" in output
     assert "  use_b.py:2 call of run at b.py:1" in output
+
+
+def test_F003_AC1_comments_in_imports_and_code_before_declarations(graph_of):
+    graph = graph_of(
+        {
+            "a.js": 'const A = () => import(/* webpackChunkName: "b" */ "./b");\n',
+            "b.js": "",
+            "b.d.ts": "",
+        }
+    )
+    assert imports(graph, "a.js") == ["b.js"]
+
+
+def uses(files):
+    """Expected uses are written in the files: `LINK` where linked, `NAME` where only the name fits."""
+    return {
+        (path, number): "LINK" in line
+        for path, text in files.items()
+        for number, line in enumerate(text.splitlines(), 1)
+        if "LINK" in line or "NAME" in line
+    }
+
+
+LIB_PY = "def total(): pass\ndef other(): pass\n"
+CASES = {
+    "module variable": (
+        "total",
+        {
+            "lib.py": LIB_PY,
+            "m.py": "from lib import other\ntotal = other()\nprint(total)\ndef f():\n    return total\n",
+        },
+    ),
+    "optional import": (
+        "total",
+        {
+            "lib.py": LIB_PY,
+            "m.py": "try:\n    from lib import total\nexcept ImportError:\n    total = None\ntotal()  # LINK\n",
+        },
+    ),
+    "module variable in JavaScript": (
+        "total",
+        {"lib.js": "export function total() {}\n", "m.js": "const total = 1;\nuse(total);\n"},
+    ),
+    "variable of a callback": (
+        "total",
+        {
+            "lib.js": "export function total() {}\n",
+            "m.js": "describe('x', function () {\n if (y) { var total = 1; }\n use(total);\n});\ntotal(); // NAME\n",
+        },
+    ),
+    "constant in Go": (
+        "total",
+        {
+            "lib.go": "package m\nfunc total() {}\n",
+            "m.go": "package m\nfunc f() {\n const total = 1\n use(total)\n}\n",
+        },
+    ),
+    "field in Java": (
+        "name",
+        {
+            "B.java": "class B {\n String name;\n B name(String name) {\n  this.name = name;\n  o.name = 1;\n"
+            "  return this;\n }\n void f() {\n  this.name(1); // LINK\n }\n}\n"
+        },
+    ),
+    "renamed re-export in Python": (
+        "run",
+        {
+            "pkg/__init__.py": "from .core import run as start\n",
+            "pkg/core.py": "def run(): pass\n",
+            "m.py": "from pkg import start\nstart()  # LINK\n",
+            "n.py": "import pkg\npkg.start()  # LINK\n",
+        },
+    ),
+    "renamed re-export in TypeScript": (
+        "draw",
+        {
+            "ui/index.ts": "export { draw as paint } from './d';\n",
+            "ui/d.ts": "export function draw() {}\n",
+            "m.ts": "import { paint } from './ui';\npaint(); // LINK\n",
+        },
+    ),
+    "re-export through any file": (
+        "draw",
+        {
+            "api.ts": "export * from './d';\n",
+            "d.ts": "function hidden() {}\nexport { hidden as draw };\n",
+            "e.ts": "export function draw() {}\n",
+            "m.ts": "import { draw } from './api';\ndraw();\n",
+            "n.ts": "import * as e from './e';\ne.draw(); // LINK\n",
+        },
+    ),
+    "imported from elsewhere": (
+        "join",
+        {
+            "util.py": "def join(): pass\ndef x(): pass\n",
+            "m.py": "from os.path import join\nfrom util import x\njoin()\n",
+        },
+    ),
+    "built-in function": (
+        "open",
+        {
+            "util.py": "def open(): pass\ndef x(): pass\n",
+            "m.py": "from util import x\nopen('f')  # NAME\n",
+        },
+    ),
+    "imported from elsewhere in JavaScript": (
+        "join",
+        {
+            "util.js": "export function join() {}\nexport function x() {}\n",
+            "m.js": "import { join } from 'path';\nimport { x } from './util';\njoin();\n",
+        },
+    ),
+    "function of another Go package": (
+        "New",
+        {
+            "go.mod": "module m\n",
+            "a/a.go": "package a\nfunc New() {}\n",
+            "m.go": 'package main\nimport (\n "errors"\n "m/a"\n)\nfunc f() {\n errors.New()\n a.New() // LINK\n}\n',
+        },
+    ),
+    "static function of JavaScript": (
+        "keys",
+        {"m.js": "export function keys() {}\nObject.keys({}); // NAME\nkeys(); // LINK\n"},
+    ),
+    "method of an outside module": (
+        "Context.exit",
+        {"m.py": "import sys\nclass Context:\n    def exit(self): pass\nsys.exit(1)\n"},
+    ),
+    "inherited from outside": (
+        "start",
+        {
+            "m.py": "class Server:\n    def start(self): pass\nclass W(Thread):\n    def run(self):\n"
+            "        self.start()  # NAME\n"
+        },
+    ),
+    "inherited in Java": (
+        "close",
+        {
+            "A.java": "class A { void close() {} }\n",
+            "B.java": "class B extends ext.Base {\n void f() {\n  close(); // NAME\n }\n}\n",
+        },
+    ),
+    "wrapper of a renamed import": (
+        "total",
+        {
+            "lib.py": LIB_PY,
+            "m.py": "from lib import total as _total\ndef total():\n    return _total()  # LINK\n",
+        },
+    ),
+    "object method beside an import": (
+        "save",
+        {
+            "api.js": "export function save() {}\n",
+            "m.js": "import { save } from './api';\nexport default { methods: { save() {\n return save(); // LINK\n} } };\n",
+        },
+    ),
+    "unknown object": (
+        "save",
+        {
+            "a.py": "class A:\n    def save(self): pass\n",
+            "b.py": "class B:\n    def save(self): pass\n",
+            "m.py": "from a import A\nfrom b import B\ndef f(x):\n    x.save()  # NAME\n    A().save()  # LINK\n",
+        },
+    ),
+    "class through its module": (
+        "save",
+        {
+            "pkg/__init__.py": "",
+            "pkg/db.py": "class DB:\n    def save(self): pass\n",
+            "m.py": "import pkg.db\nfrom pkg import db\npkg.db.DB().save()  # LINK\ndb.DB().save()  # LINK\n",
+        },
+    ),
+    "static import in Java": (
+        "round",
+        {
+            "s/Money.java": "package s;\npublic class Money { public static int round() { return 1; } }\n",
+            "t/B.java": "package t;\nimport static s.Money.round;\nclass B { int f() {\n return round(); // LINK\n} }\n",
+        },
+    ),
+    "member of a CommonJS module": (
+        "total",
+        {
+            "lib.js": "function total() {}\nmodule.exports = {\n total, // LINK\n};\n",
+            "m.js": "const lib = require('./lib');\nconst sum = require('./lib').total;\nlib.total(); // LINK\nsum(); // LINK\n",
+        },
+    ),
+}
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_F003_AC4_uses_follow_what_the_imports_say(graph_of, case):
+    symbol, files = CASES[case]
+    assert linked(graph_of(files), symbol) == uses(files)
+
+
+def test_F003_AC4_each_use_leads_to_its_own_namesake(graph_of):
+    graph = graph_of(
+        {
+            "a.py": "def run(): pass\n",
+            "b.py": "def run(): pass\ndef other(): pass\n",
+            "m.py": "from a import run\nfrom b import other\nimport a, b\nrun()\na.run()\nb.run()\n",
+        }
+    )
+    found = {r.line: [d.path for d in r.targets] for r in graph.references("run")}
+    assert found == {4: ["a.py"], 5: ["a.py"], 6: ["b.py"]}
 
 
 def test_F003_AC5_graph_follows_edits(write):
@@ -495,7 +698,7 @@ def test_F003_AC2_AC3_commands_print_the_graph(write):
         "Defined:",
         "  cart.py:2-3 method Cart.total",
         "Used:",
-        "  main.py:7 call in run",
+        "  main.py:7 call in run (name match only)",
     ]
 
 

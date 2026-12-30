@@ -6,10 +6,12 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
+from repointel.names import Definition, Names
 from repointel.parsing import language_of
-from repointel.references import BARE, MEMBER, OWN, enclosing
+from repointel.references import FIELD
 
-JS_SUFFIXES = (".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
+# Declarations come last: the code is more useful than its types.
+JS_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".d.ts")
 # TypeScript is imported under the name of the JavaScript it compiles to.
 JS_COMPILED = {".js": (".ts", ".tsx"), ".jsx": (".tsx",), ".mjs": (".mts",), ".cjs": (".cts",)}
 
@@ -120,15 +122,6 @@ class Resolver:
 
 
 @dataclass(frozen=True)
-class Definition:
-    path: str
-    start: int
-    end: int
-    kind: str
-    qualname: str
-
-
-@dataclass(frozen=True)
 class Reference:
     """A use of a name, with the definitions it leads to: none when only the name matched."""
 
@@ -148,12 +141,6 @@ class FileDependencies:
     imports: list[tuple[int, str]]  # (line, file)
     external: list[str]
     dependents: list[tuple[int, str]]  # (distance, file)
-
-
-def _family(path: str) -> str | None:
-    """Languages that can call each other directly."""
-    language = language_of(path)
-    return "javascript" if language in {"typescript", "tsx"} else language
 
 
 class Graph:
@@ -203,62 +190,32 @@ class Graph:
         return [d for d in found if d.qualname == symbol or d.qualname.endswith("." + symbol)]
 
     def references(self, symbol: str) -> list[Reference]:
-        """Uses of a symbol, leaving out those that clearly belong to a namesake."""
+        """Uses of a symbol, leaving out those that clearly belong to something else."""
         name = symbol.rpartition(".")[2]
         wanted = set(self.definitions(symbol))
-        by_path: dict[str, set[Definition]] = defaultdict(set)
-        for definition in self.definitions(name):
-            by_path[definition.path].add(definition)
-        links = self._visible_files()
-        families = {_family(d.path) for d in wanted}
+        names = Names(self.db)
+        families = {names.family(d.path) for d in wanted}
         found: dict[tuple[str, int, str], Reference] = {}
-        rows = self.db.execute(
-            "SELECT path, line, scope, is_call, access FROM uses WHERE name = ?"
-            " ORDER BY path, line",
-            (name,),
-        )
-        for path, line, scope, is_call, access in rows:
-            if _family(path) not in families:
-                continue
-            own = by_path.get(path, set())
-            package = own.union(*(ds for p, ds in by_path.items() if _same_package(p, path)))
-            imported = set().union(*(by_path[p] for p in links[path] & by_path.keys()))
-            candidates = _candidates(
-                language_of(path), name, scope, access, own, package, imported - package
+        for local in sorted(names.renamed(name)):
+            rows = self.db.execute(
+                "SELECT path, line, scope, is_call, access, holder FROM uses WHERE name = ?",
+                (local,),
             )
-            # `x.save()` beside an unrelated `save` can still be any class's method.
-            certain = access != MEMBER or not candidates <= package
-            if candidates and certain and not candidates & wanted:
-                continue  # this use belongs to a different definition of the same name
-            targets = candidates if candidates <= wanted else set()
-            _add(found, path, line, scope, is_call, targets)
-        for path, line, scope, is_call, target in self._default_imports(name):
-            if targets := {d for d in by_path[target] & wanted if d.qualname == name}:
-                _add(found, path, line, scope, is_call, targets)
+            for path, line, scope, is_call, access, holder in rows:
+                if names.family(path) not in families:
+                    continue
+                candidates = names.resolve(path, local, scope, access, holder)
+                if access == FIELD and all(d.kind == "method" for d in candidates or wanted):
+                    continue
+                if candidates is None:
+                    if local != name:
+                        continue
+                elif not candidates & wanted:
+                    continue
+                # Overloads count as one definition.
+                certain = candidates and len({(d.path, d.qualname) for d in candidates}) == 1
+                _add(found, path, line, scope, is_call, candidates or set() if certain else set())
         return [found[key] for key in sorted(found)]
-
-    def _default_imports(self, name: str) -> list[tuple[str, int, str, int, str]]:
-        """Uses of a default export under the name its importer chose."""
-        return self.db.execute(
-            "SELECT DISTINCT uses.path, uses.line, scope, is_call, target FROM defaults"
-            " JOIN links ON links.target = defaults.path"
-            " JOIN uses ON uses.path = links.path AND uses.name = links.local"
-            " WHERE defaults.name = ?1 AND links.local NOT IN ('', ?1) AND access = ?2",
-            (name, BARE),
-        ).fetchall()
-
-    def _visible_files(self) -> dict[str, set[str]]:
-        """What each file imports, also through files that only pass on their own imports."""
-        links: dict[str, set[str]] = defaultdict(set)
-        for path, target in self.db.execute("SELECT path, target FROM links WHERE target NOT NULL"):
-            links[path].add(target)
-        for targets in list(links.values()):
-            pending = [t for t in targets if PurePosixPath(t).stem in {"__init__", "index"}]
-            while pending:
-                passed_on = links.get(pending.pop(), set()) - targets
-                targets |= passed_on
-                pending += [t for t in passed_on if PurePosixPath(t).stem in {"__init__", "index"}]
-        return links
 
 
 def _add(
@@ -274,42 +231,3 @@ def _add(
         is_call, targets = is_call or earlier.is_call, targets | {*earlier.targets}
     ordered = tuple(sorted(targets, key=lambda d: (d.path, d.start)))
     found[path, line, scope] = Reference(path, line, scope, bool(is_call), ordered)
-
-
-def _same_package(path: str, other: str) -> bool:
-    """Whether the files see each other without an import, as in Go and Java."""
-    return language_of(path) in {"go", "java"} and (
-        posixpath.dirname(path) == posixpath.dirname(other)
-    )
-
-
-def _candidates(
-    language: str | None,
-    name: str,
-    scope: str,
-    access: str,
-    own: set[Definition],
-    package: set[Definition],
-    imported: set[Definition],
-) -> set[Definition]:
-    """The definitions a use can refer to, or none when only the name is known.
-
-    `own` are those in the same file, and `package` adds the files seen without an import.
-    """
-    if access in {BARE, OWN}:
-        # The nearest enclosing definition wins. A bare name never means a method.
-        reachable = {d for d in own if access == OWN or d.kind != "method"}
-        for qualname in [*(f"{outer}.{name}" for outer in enclosing(scope)), name]:
-            if nearest := {d for d in reachable if d.qualname == qualname}:
-                return nearest
-    if access == BARE:
-        # Java imports nested classes by their short name.
-        return {
-            d
-            for d in package | imported
-            if d.qualname == name or (language == "java" and d.kind != "method")
-        }
-    if language in {"python", "go", "java"}:
-        # `x.total` is never a function of the package it is written in.
-        package = {d for d in package if "." in d.qualname}
-    return package | imported
