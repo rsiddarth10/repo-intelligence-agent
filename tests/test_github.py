@@ -456,7 +456,7 @@ def test_F006_AC7_issue_errors_end_the_command(upstream, monkeypatch):
     assert "Error: Issue 7 of octo/shop: not found" in result.stderr
 
 
-def test_F006_AC4_AC6_investigate_an_issue_end_to_end(upstream, claude, monkeypatch):
+def test_F006_AC6_investigate_an_issue_end_to_end(upstream, claude, monkeypatch):
     monkeypatch.setattr(cli, "connect", lambda: claude.client)
     monkeypatch.setattr(cli, "GitHub", lambda token: api(ROUTES))
     claude.then(call("read_file", path="cart.py", start=1, end=2)).then(
