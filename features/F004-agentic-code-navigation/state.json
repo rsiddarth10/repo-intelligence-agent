@@ -1,4 +1,11 @@
 {
   "title": "Agentic code navigation",
-  "status": "spec"
+  "status": "shipped",
+  "approvedSpec": "4f8387d45214b72a",
+  "check": {
+    "passed": true,
+    "fingerprint": "6fd8cd315163b1e2",
+    "at": "2026-12-30T10:08:38.323Z"
+  },
+  "shippedAt": "2026-12-30T10:10:59.492Z"
 }
