@@ -70,6 +70,7 @@ class Symbol:
     start: int
     end: int
     signature: str
+    is_local: bool = False  # only usable in its own block, or a member of some object
 
 
 def language_of(path: str) -> str | None:

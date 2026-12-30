@@ -24,7 +24,8 @@ class Binding:
     `original` is its name in `module`: `WHOLE` for the module itself, `DEFAULT` for what a
     JavaScript module exports by default. A `local` of `EVERY` takes over all names, as in
     `from m import *`. Without a module, the file exports its own `original` as `local`.
-    `scope` is the function that contains the import, if any.
+    `scope` is the function that contains the import, if any. An `original` such as `total@4`
+    is the definition on that line, which has no name of its own that others could use.
     """
 
     local: str
@@ -54,7 +55,7 @@ BARE = "bare"  # total
 MEMBER = "member"  # cart.total
 OWN = "own"  # self.total, this.total, or a method called without an object in Java
 FIELD = "field"  # this.total in Java, which is never a method
-LOCAL = "local"  # total, defined in the same block; the holder is its qualified name
+LOCAL = "local"  # total, defined in the same block; the holder is `total@4`, with its line
 
 IDENTIFIERS = {
     "identifier", "type_identifier", "property_identifier", "field_identifier",
@@ -105,7 +106,8 @@ BLOCKS = {
 # Definitions in JavaScript that can only be used in the block they are in.
 BLOCK_DEFINITIONS = {
     "function_declaration", "generator_function_declaration", "class_declaration",
-    "abstract_class_declaration", "variable_declarator",
+    "abstract_class_declaration", "variable_declarator", "function_signature",
+    "interface_declaration", "type_alias_declaration", "enum_declaration",
 }  # fmt: skip
 # `var` in JavaScript reaches the whole function.
 FUNCTIONS = {
@@ -289,28 +291,71 @@ def _specifier(node: Node) -> tuple[str, str]:
     return names[0], names[-1]
 
 
-def _exports(language: str, root: Node) -> list[Binding]:
+def _exports(root: Node, symbols: dict[int, Symbol]) -> list[Binding]:
     """The names a JavaScript module gives to what it exports, when they differ."""
-    if language not in {"javascript", "typescript", "tsx"}:
-        return []
     found = []
+    objects: dict[str, Node] = {}  # `const api = { ... }`
+    members: list[Node] = []  # objects that the module exports as a whole
+    for node in root.named_children:
+        for declarator in _descendants_at(node, "variable_declarator", 2):
+            value = _plain_value(declarator.child_by_field_name("value"))
+            if value is not None and value.type == "object":
+                objects[node_text(declarator.child_by_field_name("name"))] = value
     for node in root.named_children:
         if node.type == "export_statement" and node.child_by_field_name("source") is None:
             if any(c.type == "default" for c in node.children):
                 exported = node.child_by_field_name("declaration")
-                found += _exported_as(DEFAULT, exported or node.child_by_field_name("value"))
+                exported = _plain_value(exported or node.child_by_field_name("value"))
+                found += _exported_as(DEFAULT, exported)
+                members += [exported] if exported else []
             for item in _descendants(node, "export_specifier"):
                 name, alias = _specifier(item)
                 found.append(Binding(alias, "", name))
         elif node.type in {"expression_statement", "variable_declaration", "lexical_declaration"}:
             for child in node.named_children:
-                found += _assigned_exports(child)
+                assigned, whole = _assigned_exports(child)
+                found += assigned
+                members += whole
+    taken = {b.local for b in found} | {
+        s.name for s in symbols.values() if s.qualname == s.name and s.kind != "method"
+    }
+    while members:
+        value = members.pop()
+        if value.type == "ternary_expression":
+            branches = (value.child_by_field_name(f) for f in ("consequence", "alternative"))
+            members += [branch for b in branches if (branch := _plain_value(b))]
+            continue
+        given = objects.get(node_text(value)) if value.type == "identifier" else value
+        in_commonjs = value.parent is not None and value.parent.type == "assignment_expression"
+        for item in given.named_children if given and given.type == "object" else ():
+            member = symbols.get(item.id)
+            if member and (in_commonjs or member.name not in taken):
+                found.append(Binding(member.name, "", f"{member.name}@{member.start}"))
     return [binding for binding in found if binding.local != binding.original or binding.module]
 
 
-def _assigned_exports(node: Node) -> list[Binding]:
-    """`module.exports = {...}` and `exports.sum = total`, also as part of a longer chain."""
-    found = []
+def _descendants_at(node: Node, kind: str, depth: int) -> list[Node]:
+    """Nodes of a kind at most this far down."""
+    level, found = [node], []
+    for _ in range(depth):
+        level = [child for parent in level for child in parent.named_children]
+        found += [child for child in level if child.type == kind]
+    return found
+
+
+def _plain_value(node: Node | None) -> Node | None:
+    """The object in `({...})`, `{...} as Api` and `{...} satisfies Api`."""
+    while node is not None and node.type in {
+        "parenthesized_expression", "as_expression", "satisfies_expression",
+    }:  # fmt: skip
+        node = next(iter(node.named_children), None)
+    return node
+
+
+def _assigned_exports(node: Node) -> tuple[list[Binding], list[Node]]:
+    """`module.exports = {...}` and `exports.sum = total`, also as part of a longer chain.
+    The second part of the result is what the module exports as a whole."""
+    found, whole = [], []
     value: Node | None = node
     while value is not None:
         if value.type == "variable_declarator":
@@ -326,9 +371,10 @@ def _assigned_exports(node: Node) -> list[Binding]:
         holder, _, name = target.rpartition(".")
         if target == "module.exports":
             found += _exported_as(DEFAULT, last)
+            whole += [last] if last else []
         elif holder in {"exports", "module.exports"}:
             found += _exported_as(name, last)
-    return found
+    return found, whole
 
 
 def _exported_as(name: str, value: Node | None) -> list[Binding]:
@@ -467,10 +513,10 @@ class _Variables:
     def add(self, scope: str, name: str, begin: int, end: int) -> None:
         self.ranges.setdefault((scope, name), []).append((begin, end))
 
-    def covers(self, scope: str, name: str, position: int) -> bool:
-        """Whether a name used here is a variable."""
+    def covers(self, scope: str, name: str, position: int, within: int | None = None) -> bool:
+        """Whether a name used here is a variable, declared in a part smaller than `within`."""
         return any(
-            begin <= position < end
+            begin <= position < end and (within is None or end - begin < within)
             for outer in [*enclosing(scope), ""]
             if outer == scope or outer not in self.hidden
             for begin, end in self.ranges.get((outer, name), ())
@@ -546,7 +592,10 @@ def _defined_name(node: Node) -> Node | None:
 
 def extract(
     language: str, root: Node, definitions: list[tuple[Node, Symbol]]
-) -> tuple[list[Import], list[Use], list[Binding]]:
+) -> tuple[list[Import], list[Use], list[Binding], set[Symbol]]:
+    """The imports, uses and bindings of a file, and which of its symbols are local."""
+    in_javascript = language in {"javascript", "typescript", "tsx"}
+    symbols = {node.id: symbol for node, symbol in definitions}
     scopes = {node.id: symbol.qualname for node, symbol in definitions}
     # Names being defined, and keys and labels.
     not_uses = {name.id for node, _ in definitions if (name := _defined_name(node)) is not None}
@@ -555,16 +604,18 @@ def extract(
         {s.qualname for _, s in definitions if language == "python" and s.kind == "class"}
     )
     imports: list[Import] = []
-    bindings = _exports(language, root)
+    bindings = _exports(root, symbols) if in_javascript else []
+    confined: set[Symbol] = set()
+    if in_javascript:
+        confined.update(s for s in symbols.values() if s.kind == "method" and s.qualname == s.name)
     in_file: list[tuple[str, int, int]] = []  # variables outside any function
     found: list[tuple[Node, str]] = []
     members: dict[int, tuple[Node | None, str]] = {}
     called: set[int] = set()
-    # Definitions in a block: name -> [(begin, end, qualified name)]
+    # Definitions in a block: name -> [(begin, end, name and line)]
     local: dict[str, list[tuple[int, int, str]]] = {}
     annotations: set[int] = set()
     quoted: list[tuple[Node, str]] = []
-    in_javascript = language in {"javascript", "typescript", "tsx"}
     whole_file = (0, root.end_byte + 1)
     blocks = PYTHON_BLOCKS if language == "python" else BLOCKS
     stack = [(root, "", False, whole_file, whole_file)]
@@ -577,7 +628,9 @@ def extract(
             and node.type in BLOCK_DEFINITIONS
             and block != whole_file
         ):
-            local.setdefault(scope.rpartition(".")[2], []).append((*block, scope))
+            here = symbols[node.id]
+            confined.add(here)
+            local.setdefault(here.name, []).append((*block, f"{here.name}@{here.start}"))
         for parameter in _type_parameters(node):
             variables.add("", parameter, node.start_byte, node.end_byte)
         if node.type in blocks:
@@ -645,12 +698,21 @@ def extract(
         )
     # `run = traced(run)` and `try: from x import y; except ImportError: y = None` keep their
     # meaning; any other variable of the file hides what other files define.
-    known = {s.qualname for _, s in definitions} | {
+    known = {s.qualname for _, s in definitions if s not in confined} | {
         b.local for b in bindings if b.module and not b.scope
     }
     for variable, begin, end in in_file:
         if variable not in known:
             variables.add("", variable, begin, end)
+
+    def meaning(scope: str, name: str, position: int) -> str | None:
+        """`total@4` if the name means a definition in a block around this position, None if it
+        is a variable that happens to share the name, and otherwise the name itself."""
+        around = [d for d in local.get(name, ()) if d[0] <= position < d[1]]
+        if not around:
+            return None if variables.covers(scope, name, position) else name
+        begin, end, place = min(around, key=lambda d: d[1] - d[0])
+        return None if variables.covers(scope, name, position, end - begin) else place
 
     uses: dict[tuple[int, str, str, str, str], bool] = {}
     for node, scope in found:
@@ -660,15 +722,18 @@ def extract(
         )
         holder, kind = members.get(node.id, (None, MEMBER if named_member else BARE))
         used, position = node_text(node), node.start_byte
-        if kind == BARE and variables.covers(scope, used, position):
-            continue  # a variable that happens to share the name
         path = _dotted(holder)
         held_by = ""
-        if path and not variables.covers(scope, node_text(path[1]), path[1].start_byte):
-            held_by = path[0]
-        around = [d for d in local.get(used, ()) if d[0] <= position < d[1]]
-        if kind == BARE and around:
-            kind, held_by = LOCAL, min(around, key=lambda d: d[1] - d[0])[2]
+        if path:
+            first = node_text(path[1])
+            if stands_for := meaning(scope, first, path[1].start_byte):
+                held_by = stands_for + path[0].removeprefix(first)
+        if kind == BARE:
+            place = meaning(scope, used, position)
+            if place is None:
+                continue
+            if place != used:
+                kind, held_by = LOCAL, place
         key = (_line(node), used, scope, kind, held_by)
         uses[key] = uses.get(key, False) or node.id in called
     for node, scope in quoted:
@@ -681,4 +746,4 @@ def extract(
         Use(line, name, call, scope, kind, held_by)
         for (line, name, scope, kind, held_by), call in uses.items()
     ]
-    return imports, found_uses, list(dict.fromkeys(bindings))
+    return imports, found_uses, list(dict.fromkeys(bindings)), confined

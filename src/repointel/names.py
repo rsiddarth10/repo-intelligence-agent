@@ -100,6 +100,7 @@ class Names:
             if language_of(path) in {"go", "java"}:
                 self.neighbours[posixpath.dirname(path), language_of(path)].append(path)
         self._symbols: dict[str, dict[str, list[Definition]]] = {}
+        self._local: set[Definition] = set()  # of the files in _symbols
 
     @staticmethod
     def family(path: str) -> str | None:
@@ -138,7 +139,7 @@ class Names:
         if access == OWN:
             return self._own(path, name, scope)
         if access == LOCAL:
-            return {d for d in self._in_file(path).get(name, ()) if d.qualname == holder}
+            return self._at(path, holder)
         return self._member(path, holder, name, scope) if holder else None
 
     @cached_property
@@ -189,13 +190,23 @@ class Names:
         """The definitions of a file by the last part of their name."""
         if path not in self._symbols:
             found: dict[str, list[Definition]] = defaultdict(list)
-            for name, *rest in self.db.execute(
-                'SELECT name, path, start, "end", kind, qualname FROM symbols WHERE path = ?',
+            for name, is_local, *rest in self.db.execute(
+                'SELECT name, is_local, path, start, "end", kind, qualname FROM symbols'
+                " WHERE path = ?",
                 (path,),
             ):
                 found[name].append(Definition(*rest))
+                if is_local:
+                    self._local.add(found[name][-1])
             self._symbols[path] = found
         return self._symbols[path]
+
+    def _at(self, path: str, place: str) -> set[Definition]:
+        """The definition that `total@4` stands for."""
+        name, _, line = place.partition("@")
+        here = {d for d in self._in_file(path).get(name, ()) if d.start == int(line)}
+        # `const save = ...` and `{ save() {} }` can start on the same line.
+        return {d for d in here if d.kind != "method"} or here
 
     def _top_level(self, path: str, name: str) -> set[Definition]:
         """What a file defines under this name for others. Java finds nested classes too."""
@@ -203,7 +214,7 @@ class Names:
         return {
             d
             for d in self._in_file(path).get(name, ())
-            if d.kind != "method" and (java or d.qualname == name)
+            if d.kind != "method" and (java or d.qualname == name) and d not in self._local
         }
 
     def _bare(self, path: str, name: str, scope: str) -> set[Definition] | None:
@@ -216,6 +227,7 @@ class Names:
                     d
                     for d in own
                     if d.qualname == f"{outer}.{name}"
+                    and d not in self._local
                     and (d.kind != "method" or (in_class and not _is_constructor(d)))
                 }
             else:
@@ -262,19 +274,39 @@ class Names:
         seen.add((file, name))
         if language_of(file) == "java":  # static imports take methods
             return {d for d in self._in_file(file).get(name, ()) if not _is_constructor(d)}
+        if self.family(file) == "javascript":
+            return self._exported_javascript(file, name, seen)
         if here := self._top_level(file, name):
             fallback = language_of(file) == "python" and self._origins(file, "", name)
             return here | {_ALTERNATIVE} if fallback else here
-        if self.family(file) == "javascript" and (
-            # `module.exports = { total() {} }`
-            here := {d for d in self._in_file(file).get(name, ()) if d.qualname == name}
-        ):
-            return here
+        return self._passed_on(file, name, seen) or self._through_stars(file, name, seen)
+
+    def _passed_on(self, file: str, name: str, seen: set[tuple[str, str]]) -> set[Definition]:
+        """What a name that the file imports stands for."""
+        found: set[Definition] = set()
+        for module, original in self._origins(file, "", name):
+            for target in self._sources(file, module, original)[0]:
+                found |= self._exported(target, original, seen)
+        return found
+
+    def _exported_javascript(
+        self, file: str, name: str, seen: set[tuple[str, str]]
+    ) -> set[Definition]:
+        """An export can have another name than the thing in the file that it stands for."""
         found: set[Definition] = set()
         for module, original in self.bindings.get((file, ""), {}).get(name, ()):
-            for target in self._sources(file, module, original)[0] if module else (file,):
-                found |= self._exported(target, original, seen)
-        return found or self._through_stars(file, name, seen)
+            if module:
+                continue
+            if "@" in original:
+                found |= self._at(file, original)
+            else:
+                found |= self._top_level(file, original) or self._passed_on(file, original, seen)
+        return (
+            found
+            or self._top_level(file, name)
+            or self._passed_on(file, name, seen)
+            or self._through_stars(file, name, seen)
+        )
 
     def _package(self, path: str) -> list[str]:
         """Files that are visible without an import, as in Go and Java."""
@@ -330,6 +362,8 @@ class Names:
                     return module
                 break
         outer, _, last = holder.rpartition(".")
+        if not outer and "@" in holder:
+            return self._at(path, holder)
         if not outer:
             return self._bare(path, holder, scope)
         found = self._object(path, outer, scope)

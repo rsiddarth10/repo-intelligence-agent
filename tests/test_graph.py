@@ -891,16 +891,104 @@ def test_F003_AC4_each_use_leads_to_its_own_namesake(graph_of):
     assert found == {4: ["a.py"], 5: ["a.py"], 6: ["b.py"]}
 
 
-def test_F003_AC4_function_in_a_callback_is_told_from_an_import(graph_of):
-    graph = graph_of(
+SAME_FILE = {
+    "callbacks": (
+        "render",
         {
-            "lib.js": "export function render() {}\n",
-            "m.js": "import { render } from './lib';\nrender();\nit('x', () => {\n"
-            "  const render = () => 1;\n  render();\n});\n",
-        }
-    )
-    found = {r.line: {(t.path, t.start) for t in r.targets} for r in graph.references("render")}
-    assert found == {2: {("lib.js", 1)}, 5: {("m.js", 4)}}
+            "r.js": "export function render() {}\nit('a', () => {\n  const render = () => 1;\n  render();\n});\n"
+            "it('b', () => {\n  const render = () => 2;\n  render();\n});\n",
+            "m.js": "import { render } from './r';\nrender();\nit('c', () => {\n"
+            "  function render() {}\n  render();\n});\n",
+        },
+        {"r.js:4": "r.js:3", "r.js:8": "r.js:7", "m.js:2": "r.js:1", "m.js:5": "m.js:4"},
+    ),
+    "method of a returned object": (
+        "dispatch",
+        {
+            "a.js": "export function wrap(store) {\n  const dispatch = () => {};\n  return {\n"
+            "    dispatch: (a) => dispatch(a),\n  };\n}\n"
+        },
+        {"a.js:4": "a.js:2"},
+    ),
+    "member of an object that is not exported": (
+        "list",
+        {
+            "users.js": "exports.list = () => [];\n",
+            "index.js": "const { list } = require('./users');\nregister({ list: () => 1 });\n"
+            "module.exports = { list };\n",
+            "m.js": "const { list } = require('./index');\nlist();\n",
+        },
+        {"index.js:3": "users.js:1", "m.js:2": "users.js:1"},
+    ),
+    "exported constant beside a local function": (
+        "format",
+        {
+            "a.js": "const format = make();\nrun(() => {\n  const format = () => 1;\n});\n"
+            "export { format };\n",
+            "m.js": "import { format } from './a';\nformat();\n",
+        },
+        {"m.js:2": ""},
+    ),
+    "exported method beside a function": (
+        "save",
+        {
+            "a.js": "function save() {}\nmodule.exports = {\n  save() { return save(); },\n};\n",
+            "m.js": "const a = require('./a');\na.save();\n",
+        },
+        {"a.js:3": "a.js:1", "m.js:2": "a.js:3"},
+    ),
+    "object exported by name": (
+        "save",
+        {
+            "a.ts": "const api = {\n  save() {},\n};\nexport default api;\n",
+            "b.ts": "export default {\n  save() {},\n} as Api;\n",
+            "m.ts": "import a from './a';\nimport b from './b';\na.save();\nb.save();\n",
+        },
+        {"m.ts:3": "a.ts:2", "m.ts:4": "b.ts:2"},
+    ),
+    "one of two exported objects": (
+        "read",
+        {
+            "a.js": "export default ok\n  ? {\n      read() {},\n    }\n  : {\n      read() {},\n    };\n",
+            "m.js": "import a from './a';\na.read();\n",
+        },
+        {"m.js:2": "a.js:3 a.js:6"},
+    ),
+    "types in callbacks": (
+        "State",
+        {
+            "a.ts": "it('a', () => {\n  type State = 1;\n  let s: State;\n});\n"
+            "it('b', () => {\n  interface State {}\n  let s: State;\n});\n",
+        },
+        {"a.ts:3": "a.ts:2", "a.ts:7": "a.ts:6"},
+    ),
+    "exports that swap names": (
+        "one",
+        {
+            "a.js": "function one() {}\nfunction two() {}\nexport { one as two, two as one };\n",
+            "m.js": "import { two } from './a';\ntwo();\n",
+        },
+        {"a.js:3": "a.js:1", "m.js:2": "a.js:1"},
+    ),
+    "class in a callback": (
+        "run",
+        {
+            "m.js": "it('a', () => {\n  class Job {\n    run() {}\n  }\n  new Job().run();\n});\n"
+            "it('b', () => {\n  const Job = make();\n  new Job().run();\n});\n",
+        },
+        {"m.js:5": "m.js:3", "m.js:9": ""},
+    ),
+}
+
+
+@pytest.mark.parametrize("case", SAME_FILE)
+def test_F003_AC4_same_name_in_one_file(graph_of, case):
+    symbol, files, expected = SAME_FILE[case]
+    found = {
+        f"{r.path}:{r.line}": " ".join(sorted(f"{t.path}:{t.start}" for t in r.targets))
+        for r in graph_of(files).references(symbol)
+    }
+    assert found == expected
 
 
 def test_F003_AC5_graph_follows_edits(write):

@@ -1,6 +1,6 @@
 """Split files into chunks that follow the structure of the code."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from repointel.parsing import Symbol, iter_definitions, language_of, parse
 from repointel.references import Binding, Import, Use, extract
@@ -82,7 +82,8 @@ def chunk_file(path: str, source: bytes) -> ParsedFile:
         root = parse(language, source)
         definitions = list(iter_definitions(root, source))
         symbols = [symbol for _, symbol in definitions]
-        imports, uses, bindings = extract(language, root, definitions)
+        imports, uses, bindings, local = extract(language, root, definitions)
+        symbols = [replace(s, is_local=True) if s in local else s for s in symbols]
     owners = _owners(symbols, len(lines))
     chunks: list[Chunk] = []
 

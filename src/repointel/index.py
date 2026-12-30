@@ -17,7 +17,7 @@ from repointel.graph import Resolver
 from repointel.parsing import Symbol
 
 # Increase when the tables or the way files are chunked change; old indexes are then rebuilt.
-SCHEMA_VERSION = "5"
+SCHEMA_VERSION = "6"
 EMBED_BATCH = 64
 
 SCHEMA = """
@@ -25,7 +25,8 @@ CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE files (path TEXT PRIMARY KEY, sha TEXT NOT NULL, language TEXT);
 CREATE TABLE symbols (
     path TEXT NOT NULL, name TEXT NOT NULL, qualname TEXT NOT NULL, kind TEXT NOT NULL,
-    start INTEGER NOT NULL, "end" INTEGER NOT NULL, signature TEXT NOT NULL
+    start INTEGER NOT NULL, "end" INTEGER NOT NULL, signature TEXT NOT NULL,
+    is_local INTEGER NOT NULL
 );
 CREATE INDEX symbols_by_path ON symbols (path);
 CREATE INDEX symbols_by_name ON symbols (name);
@@ -176,9 +177,9 @@ class Index:
         parsed = chunk_file(path, source)
         self.db.execute("INSERT INTO files VALUES (?, ?, ?)", (path, sha, parsed.language))
         self.db.executemany(
-            "INSERT INTO symbols VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO symbols VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             [
-                (path, s.name, s.qualname, s.kind, s.start, s.end, s.signature)
+                (path, s.name, s.qualname, s.kind, s.start, s.end, s.signature, s.is_local)
                 for s in parsed.symbols
             ],
         )
@@ -264,7 +265,7 @@ class Index:
         self, where: str = "1", values: tuple[object, ...] = ()
     ) -> list[tuple[str, Symbol]]:
         rows = self.db.execute(
-            'SELECT path, name, qualname, kind, start, "end", signature FROM symbols'
+            'SELECT path, name, qualname, kind, start, "end", signature, is_local FROM symbols'
             f" WHERE {where} ORDER BY path, start",
             values,
         )
