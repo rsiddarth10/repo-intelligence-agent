@@ -1,28 +1,25 @@
 Verdict: FAIL
-Fingerprint: b15f3965ac055cfd
+Fingerprint: caaeba28b65b422d
+
+The program behaves as the spec asks in everything I ran, and the sign-in problem from round 1 is fixed. The verdict is FAIL only because one part of AC3, refusing ignored files, has no test that would notice it breaking.
 
 ## Criteria
-- F004-AC1: met. `tests/test_agent.py::test_F004_AC1_every_tool_returns_located_code` compares exact output of the tools, including paths and line numbers. Also checked on seven real repositories (express, mux, zustand, axios, pinia, spring-petclinic, pflag): every line number from `read_file` and `search_code` matched the file, and `find_text` found exactly the lines a brute-force scan found.
-- F004-AC2: met. `test_F004_AC2_loop_runs_tools_until_the_answer` goes through the real SDK client and checks that both results of one turn are in one message, in order, and that history only grows. Confirmed with the real command against a local fake server.
-- F004-AC3: met. `test_F004_AC3_*` cover `.env`, `..`, absolute paths, secrets in results, and links (skipped where links can't be created). Also refused in my runs: git-ignored files, `secrets.yaml`, `a.py::$DATA`, a folder replaced by a junction, and a file that gained a private key or was deleted after indexing.
-- F004-AC4: met. `test_F004_AC4_mistakes_are_reported_back` checks `is_error`, the message, and that the run continues, for each kind of mistake the criterion names.
-- F004-AC5: met. `test_F004_AC5_last_round_forces_an_answer` checks `tool_choice` per round and the closing instruction. A fake server that always calls tools was stopped after 30 requests with exit code 1.
-- F004-AC6: not met. The tests cover refusal, cut-off, 401/429/500, a lost connection and a computer that was never signed in. A stored sign-in that is expired or incomplete prints a traceback; see Must fix.
-- F004-AC7: met. `test_F004_AC7_*` check the shortening and its notice for rows, line ranges, chunks and long lines.
+- F004-AC1: met. `tests/test_agent.py::test_F004_AC1_every_tool_returns_located_code` compares tool output with paths and line numbers; it fails when the line numbers are shifted by one.
+- F004-AC2: met. `test_F004_AC2_loop_runs_tools_until_the_answer` checks the requests the real SDK client sends: both results in one message, and history that only grows. `test_F004_AC2_calls_of_a_model_that_was_replaced_are_dropped` fails when the filter is removed or when it also drops the text and the `fallback` block.
+- F004-AC3: behaviour met, partly untested. `test_F004_AC3_*` cover `.env`, `..`, absolute paths and secrets in results; the link test is skipped where links can't be created. No test covers ignored files, which the criterion names; see Must fix.
+- F004-AC4: met. `test_F004_AC4_mistakes_are_reported_back` fails in all seven cases when `is_error` is removed.
+- F004-AC5: met. `test_F004_AC5_last_round_forces_an_answer` fails when the last round still allows tools. With the real command and a fake server that always calls tools, the run stopped after 30 requests with exit code 1.
+- F004-AC6: met. The tests cover refusal, cut-off, 401/429/500, missing credentials, a lost connection and unusable sign-ins; the two new sign-in tests fail when the new handling is removed.
+- F004-AC7: met. `test_F004_AC7_*` fail when the notice for rows or for line ranges is removed.
 
 ## Must fix
-- src/repointel/agent.py:132 (`explain_api_error`): the SDK's credential errors, `CredentialsError` and `WorkloadIdentityError`, are neither `TypeError` nor `APIStatusError`, so they return None and `repointel ask` prints a traceback of over 200 lines instead of a clear message. This affects people who use `ant auth login`, the sign-in the program itself recommends. Reproduced with the real command, a made-up `user_oauth` profile in a temporary `%APPDATA%`, and no `ANTHROPIC_*` variables:
-  - Expired sign-in (`expires_at` in the past, token endpoint answers 400 `invalid_grant`): traceback ending in `WorkloadIdentityError: user_oauth refresh failed (HTTP 400)`.
-  - Profile present but its credentials file missing: traceback ending in `CredentialsError: Credentials file not found or empty`.
-  - `ANTHROPIC_PROFILE=missing`: traceback ending in `CredentialsError: Config file not found`.
-
-  Expected: a short message saying to sign in again, exit code 1, and a test for it. `TokenConnectionError` is both a `WorkloadIdentityError` and an `APIConnectionError`; it should keep the "could not be reached" message.
+- tests/test_agent.py (AC3; a missing test, not a defect in the program): nothing checks that `read_file` refuses an ignored file. I removed the `self.graph.has_file(path)` check in `CodeTools.file_lines` (src/repointel/tools.py) in a temporary copy. `read_file` then returned the content of a git-ignored `local_notes.py`, and all 316 non-live tests still passed. With the shipped code the same call is refused. Add a test that puts a file and a `.gitignore` naming it in a git repository, updates the index, and expects `read_file` to raise "not an indexed file". I tried such a test: it passes on the shipped code and fails on the changed copy.
 
 ## Notes
-- An error event inside a stream is reported as "returned an error (200): Overloaded", and a rate limit there doesn't get the rate limit message. The text is still understandable.
-- A 200 response whose stream ends before its first event gives an `AssertionError` traceback, and tool arguments that aren't valid JSON give a `ValueError` traceback from the SDK. Neither should happen in ordinary use, because the tools are strict.
-- A lone surrogate (`"\ud800"`) as `path`, `symbol` or `text` raises `UnicodeEncodeError` in the tools instead of a `ToolError`. Only seen by calling the tools directly.
-- After a mid-turn model fallback, calls before the `fallback` block are run and sent back too. The SDK's documentation says some blocks before it must be left out, without saying which; its own tool runner also answers such calls unless resumption is on. Not checkable without the real API; compare with the fallback guide.
-- If a file changes during a run, `read_file` shows the new content while the other tools use the index, so line numbers can disagree.
-- The largest possible `read_file` result is about 200,000 characters (400 lines of 500). The largest search result seen on the real repositories was about 18,000.
-- The real API was not tested: there are no credentials on this computer. Try one real question before relying on the request settings.
+- Round 1's must-fix item is confirmed fixed. Its script now gives a one-line message and exit code 1 for an expired sign-in and for a missing credentials file. So do a missing profile, credentials that aren't valid JSON or aren't an object, and an unknown sign-in type. Being offline during a refresh keeps the "could not be reached" message.
+- A default profile file that isn't valid JSON is reported as "needs credentials" rather than as unreadable. The advice still works.
+- What is sent back after a fallback matches the rule described in the review request, also with two fallbacks in one turn. A tool call cut off by the fallback doesn't crash the run.
+- If a turn stops for tool use but its only calls come before the last `fallback` block, the next user message has empty content (`"content": []`), which the API may reject. I found no sign that the API produces such a turn.
+- The SDK's documentation for resumed turns says a replacement model may start its text again, so an answer could repeat text from before a fallback.
+- Not changed since round 1 and still true: a stream that ends before its first event gives a traceback; a lone surrogate in a tool argument isn't reported as a tool error; `read_file` reads the current file while the other tools use the index.
+- The real API was not tested, because there are no credentials on this computer. Try one real question before relying on the request settings.

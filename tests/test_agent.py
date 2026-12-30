@@ -99,6 +99,18 @@ def test_F004_AC3_secrets_never_reach_results(code):
     assert "hunter2" not in code.run("search_code", {"query": "TOKEN hunter2"})
 
 
+def test_F004_AC3_ignored_file_is_refused(write):
+    root = write({**FILES, ".gitignore": "notes.py\n", "notes.py": "PRIVATE = 1\n"})
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    with Index(root) as index:
+        index.update()
+        code = CodeTools(index)
+        with pytest.raises(ToolError, match="not an indexed file"):
+            code.run("read_file", {"path": "notes.py", "start": 1, "end": 1})
+        assert "notes.py" not in code.run("list_files", {"pattern": "*"})
+        assert code.run("find_text", {"text": "PRIVATE"}) == "No matches."
+
+
 def test_F004_AC3_file_that_became_a_link_is_refused(code, tmp_path):
     (tmp_path / "private.txt").write_text("private\n")
     target = code.index.root / "tax.py"
