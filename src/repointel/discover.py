@@ -8,7 +8,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 
 from repointel.parsing import language_of
-from repointel.programs import find_program
+from repointel.programs import find_program, git_environment
 
 MAX_BYTES = 1_000_000
 MAX_LINE_BYTES = 5_000  # longer lines mean minified or generated content
@@ -69,7 +69,7 @@ def _git_files(root: Path) -> list[str] | None:
             # fsmonitor can name a program to run, so never honour the repository's setting.
             [git, "-c", "core.fsmonitor=false", "ls-files", "-z",
              "--cached", "--others", "--exclude-standard"],
-            cwd=root, capture_output=True, check=False, env={**os.environ, "LC_ALL": "C"},
+            cwd=root, capture_output=True, check=False, env=git_environment(),
         )  # fmt: skip
         if result.returncode == 0:
             return sorted({os.fsdecode(name) for name in result.stdout.split(b"\0") if name})

@@ -11,15 +11,22 @@ from typing import Any
 import httpx2
 
 from repointel.embedding import cache_home
-from repointel.programs import find_program
+from repointel.programs import find_program, git_environment
 
 API = "https://api.github.com"
 MAX_COMMENTS = 50
+REJECTED = "GitHub rejected the token. Check GITHUB_TOKEN, GH_TOKEN or `gh auth status`."
+_SHORT_HASH = re.compile(r"[0-9a-f]{4,39}", re.IGNORECASE)
 _URL = re.compile(
-    r"(?:https?://)?(?:www\.)?github\.com/([A-Za-z0-9][A-Za-z0-9-]*)/([\w.-]+?)(?:\.git)?/?"
+    r"(?:https?://)?(?:www\.)?github\.com/([a-z0-9][\w-]*)/([\w.-]+?)(?:\.git)?/?",
+    re.IGNORECASE | re.ASCII,
 )
 _REMOTE = re.compile(
-    r"(?:https?://(?:[^@/]+@)?github\.com/|(?:ssh://)?git@github\.com[:/])([\w-]+)/([\w.-]+?)(?:\.git)?/?"
+    r"(?:https?://(?:[^@/]+@)?(?:www\.)?github\.com(?::\d+)?/"
+    r"|ssh://(?:git@)?(?:ssh\.)?github\.com(?::\d+)?/"
+    r"|(?:git@)?github\.com(?:-[\w-]+)?:/?)"  # an SSH alias such as github.com-work
+    r"([a-z0-9][\w-]*)/([\w.-]+?)(?:\.git)?/?",
+    re.IGNORECASE | re.ASCII,
 )
 
 
@@ -53,6 +60,8 @@ def parse_url(text: str) -> Repo | None:
 def find_token() -> str | None:
     for name in ("GITHUB_TOKEN", "GH_TOKEN"):
         if token := os.environ.get(name, "").strip():
+            if not re.fullmatch(r"[!-~]+", token):
+                raise GitHubError(f"{name} contains characters that no token has. Set it again.")
             return token
     if gh := find_program("gh"):
         command = [gh, "auth", "token", "--hostname", "github.com"]
@@ -67,17 +76,24 @@ def run_git(folder: Path, *arguments: str, token: str | None = None) -> str:
     git = find_program("git")
     if git is None:
         raise GitHubError("git is not installed.")
-    settings = {"core.fsmonitor": "false", "core.hooksPath": os.devnull}
+    settings = {
+        "core.fsmonitor": "false",
+        "core.hooksPath": os.devnull,
+        "core.longpaths": "true",
+        "credential.helper": "",  # forget the configured ones, which can open a window
+        "http.followRedirects": "false",  # they would carry the token along
+    }
     if token:
         credentials = base64.b64encode(f"x-access-token:{token}".encode()).decode()
         # Limited to github.com, and passed through the environment because other users of the
         # computer can see command lines.
         settings["http.https://github.com/.extraHeader"] = f"Authorization: Basic {credentials}"
     environment = {
-        **os.environ,
+        **git_environment(),
         "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ASKPASS": "",  # set but empty: don't look for another program that asks
+        "GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
         "GIT_LFS_SKIP_SMUDGE": "1",
-        "LC_ALL": "C",
     }
     environment["GIT_CONFIG_COUNT"] = str(len(settings))
     for i, (key, value) in enumerate(settings.items()):
@@ -98,21 +114,39 @@ def fetch(repo: Repo, ref: str | None = None, token: str | None = None) -> Path:
     if ref is not None and (ref.startswith("-") or ":" in ref):
         raise GitHubError(f"{ref} is not a valid branch, tag or commit.")
     run_git(folder, "init", "--quiet")
-    try:
+
+    def download(wanted: str) -> None:
         run_git(folder, "fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules",
-                "--end-of-options", repo.clone_url, ref or "HEAD", token=token)  # fmt: skip
+                "--end-of-options", repo.clone_url, wanted, token=token)  # fmt: skip
+
+    try:
+        try:
+            download(ref or "HEAD")
+        except GitHubError as error:
+            # Git can only ask for a commit by its full hash.
+            if not (ref and _SHORT_HASH.fullmatch(ref) and _is_unknown_ref(str(error))):
+                raise
+            download(GitHub(token).full_hash(repo, ref) or ref)
     except GitHubError as error:
-        raise GitHubError(_explain_fetch(repo, ref, str(error))) from error
+        raise GitHubError(_explain_fetch(repo, ref, str(error), bool(token))) from error
     # This copy belongs to the program, so nothing of the user's can be lost here.
     run_git(folder, "checkout", "--quiet", "--force", "--detach", "FETCH_HEAD")
     run_git(folder, "clean", "--quiet", "-ffdx")
     return folder
 
 
-def _explain_fetch(repo: Repo, ref: str | None, message: str) -> str:
+def _is_unknown_ref(message: str) -> bool:
     lowered = message.lower()
-    if "couldn't find remote ref" in lowered or "not our ref" in lowered:
+    return "couldn't find remote ref" in lowered or "not our ref" in lowered
+
+
+def _explain_fetch(repo: Repo, ref: str | None, message: str, has_token: bool) -> str:
+    lowered = message.lower()
+    if _is_unknown_ref(message):
         return f"{repo} has no branch, tag or commit called {ref}." if ref else f"{repo} is empty."
+    refused = any(m in lowered for m in ("could not read username", "authentication failed"))
+    if has_token and refused:  # GitHub answers "not found" when a valid token has no access
+        return REJECTED
     if any(m in lowered for m in ("not found", "could not read username", "authentication failed")):
         return (
             f"{repo} doesn't exist or you don't have access."
@@ -159,10 +193,13 @@ class GitHub:
         except httpx2.HTTPError as error:
             raise GitHubError(f"GitHub could not be reached: {error}") from error
         if response.is_success:
-            return response.json()
+            try:
+                return response.json()
+            except ValueError as error:
+                raise GitHubError("GitHub sent an answer that can't be read. Try again.") from error
         status = response.status_code
         if status == 401:
-            raise GitHubError("GitHub rejected the token. Check GITHUB_TOKEN or `gh auth status`.")
+            raise GitHubError(REJECTED)
         limited = response.headers.get("x-ratelimit-remaining") == "0"
         if status == 429 or (status == 403 and limited):
             raise GitHubError(
@@ -177,6 +214,13 @@ class GitHub:
         except ValueError:
             detail = ""
         raise GitHubError(f"GitHub returned an error ({status}). {detail}".strip())
+
+    def full_hash(self, repo: Repo, short: str) -> str | None:
+        """The hash of the commit that a shortened one stands for."""
+        try:
+            return str(self.request("GET", f"/repos/{repo}/commits/{short}")["sha"])
+        except GitHubError:
+            return None
 
     def issue(self, repo: Repo, number: int) -> Issue:
         base = f"/repos/{repo}/issues/{number}"

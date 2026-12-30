@@ -1,6 +1,8 @@
 import base64
 import json
 import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import httpx2
 import pytest
@@ -45,6 +47,8 @@ def upstream(tmp_path, monkeypatch):
         ("https://github.com/octo/shop.git", REPO),
         ("https://github.com/octo/shop/", REPO),
         ("github.com/octo/shop", REPO),
+        ("https://GitHub.com/octo/shop", REPO),
+        ("https://github.com/alice_corp/shop", Repo("alice_corp", "shop")),
         ("https://github.com/octo/shop.js", Repo("octo", "shop.js")),
         ("https://gitlab.com/octo/shop", None),
         ("https://github.com.evil.com/octo/shop", None),
@@ -94,6 +98,85 @@ def test_F006_AC2_unknown_and_unsafe_refs(upstream):
         fetch(REPO, "--upload-pack=touch x")
 
 
+@pytest.mark.parametrize("mode", ["everything", "index only"])
+def test_F006_AC2_repository_of_a_running_hook_is_not_touched(
+    upstream, tmp_path, monkeypatch, mode
+):
+    mine = tmp_path / "mine"
+    mine.mkdir()
+    git(mine, "init", "-q")
+    (mine / "work.py").write_text("committed\n")
+    git(mine, "add", ".")
+    git(mine, "commit", "-qm", "mine")
+    (mine / "work.py").write_text("changed\n")
+    (mine / "new.py").write_text("untracked\n")
+    before = {p: p.read_bytes() for p in mine.rglob("*") if p.is_file()}
+    monkeypatch.setenv("GIT_INDEX_FILE", str(mine / ".git" / "index"))
+    if mode == "everything":
+        monkeypatch.setenv("GIT_DIR", str(mine / ".git"))
+        monkeypatch.setenv("GIT_WORK_TREE", str(mine))
+    result = run(cli.app, ["chunks", "https://github.com/octo/shop"])
+    assert result.stdout.splitlines() == ["cart.py:1-2 function total", "old.py:1-1 module"]
+    assert {p: p.read_bytes() for p in mine.rglob("*") if p.is_file()} == before
+
+
+def test_F006_AC2_own_copy_is_restored_and_hooks_do_not_run(upstream):
+    folder = fetch(REPO)
+    (folder / "cart.py").write_text("damaged\n")
+    (folder / "left_over.py").write_text("x = 1\n")
+    hook = folder / ".git" / "hooks" / "post-checkout"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\ntouch hook_ran\n", newline="\n")
+    hook.chmod(0o755)
+    fetch(REPO)
+    assert sorted(p.name for p in folder.iterdir()) == [".git", "cart.py", "old.py"]
+    assert (folder / "cart.py").read_text().startswith("def total")
+
+
+def test_F006_AC2_tags_and_commits(upstream, monkeypatch):
+    done = subprocess.run(["git", "rev-parse", "HEAD"], cwd=upstream, capture_output=True)
+    commit = done.stdout.decode().strip()
+    git(upstream, "tag", "-a", "v1.0", "-m", "release")
+    git(upstream, "rm", "-q", "old.py")
+    git(upstream, "commit", "-qm", "two")
+    route = f"/repos/octo/shop/commits/{commit[:7]}"
+    monkeypatch.setattr(github, "GitHub", lambda token: api({route: {"sha": commit}}))
+    for ref in ("v1.0", commit, commit[:7]):
+        assert (fetch(REPO) / "old.py").exists() is False
+        assert (fetch(REPO, ref) / "old.py").exists()
+    monkeypatch.setattr(
+        github, "GitHub", lambda token: api({"/repos/octo/shop/commits/abcdef1": (422, {})})
+    )
+    with pytest.raises(GitHubError, match="no branch, tag or commit called abcdef1"):
+        fetch(REPO, "abcdef1")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["chunks"],
+        ["index", "--no-vectors"],
+        ["search", "total", "--no-vectors"],
+        ["deps", "cart.py"],
+        ["refs", "total"],
+        ["ask", "Why?", "--no-vectors"],
+        ["investigate", "Crash", "--no-vectors"],
+    ],
+)
+def test_F006_AC2_every_command_takes_a_ref(upstream, monkeypatch, command):
+    used = []
+    monkeypatch.setattr(cli, "find_token", lambda: "hunter2")
+
+    def record(*arguments):
+        used.append(arguments)
+        raise GitHubError("stop")
+
+    monkeypatch.setattr(cli, "fetch", record)
+    name, *rest = command
+    run(cli.app, [name, "https://github.com/octo/shop", *rest, "--ref", "v1"])
+    assert used == [(REPO, "v1", "hunter2")]
+
+
 def test_F006_AC2_ref_needs_a_url(write):
     result = run(cli.app, ["chunks", str(write({"a.py": "x\n"})), "--ref", "main"])
     assert result.exit_code == 1
@@ -110,6 +193,100 @@ def test_F006_AC3_token_sources(monkeypatch):
     monkeypatch.delenv("GITHUB_TOKEN")
     monkeypatch.delenv("GH_TOKEN")
     assert find_token() is None
+
+
+def test_F006_AC3_token_of_the_gh_sign_in(monkeypatch):
+    commands = []
+
+    def answer(command, **_):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, "three\n", "")
+
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.setattr(github, "find_program", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(github.subprocess, "run", answer)
+    assert find_token() == "three"
+    assert commands == [["/bin/gh", "auth", "token", "--hostname", "github.com"]]
+
+
+@pytest.mark.parametrize("token", ["hunter2\nx", "hunter2\u20ac", "hunter2 x"])
+def test_F006_AC3_malformed_token_is_not_printed(monkeypatch, token):
+    monkeypatch.setenv("GITHUB_TOKEN", token)
+    for arguments in (["chunks"], ["investigate", "--issue", "3"]):
+        result = run(cli.app, [arguments[0], "https://github.com/octo/shop", *arguments[1:]])
+        assert result.exit_code == 1
+        assert "GITHUB_TOKEN contains characters" in result.stderr
+        assert "hunter2" not in result.output
+
+
+def test_F006_AC3_only_the_download_gets_the_token(monkeypatch):
+    tokens = {}
+    monkeypatch.setattr(
+        github, "run_git", lambda _, name, *a, token=None: tokens.setdefault(name, token) or ""
+    )
+    fetch(REPO, token="hunter2")
+    assert tokens == {"init": None, "fetch": "hunter2", "checkout": None, "clean": None}
+
+
+@pytest.fixture
+def server():
+    """A web server that gives every request the same reply and counts them."""
+    servers = []
+
+    def start(status, **headers):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.server.hits += 1
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name.replace("_", "-"), value)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+
+        found = HTTPServer(("127.0.0.1", 0), Handler)
+        found.hits = 0
+        found.url = f"http://127.0.0.1:{found.server_port}"
+        threading.Thread(target=found.serve_forever, daemon=True).start()
+        servers.append(found)
+        return found
+
+    yield start
+    for running in servers:
+        running.shutdown()
+        running.server_close()
+
+
+def test_F006_AC3_redirects_are_not_followed(server, tmp_path):
+    other = server(404)
+    first = server(301, Location=f"{other.url}/x/info/refs?service=git-upload-pack")
+    git(tmp_path, "init", "-q")
+    with pytest.raises(GitHubError):
+        github.run_git(tmp_path, "fetch", f"{first.url}/x", token="hunter2")
+    assert (first.hits, other.hits) == (1, 0)
+
+
+def test_F006_AC7_git_never_asks_for_a_password(server, tmp_path, monkeypatch):
+    refusing = server(401, WWW_Authenticate='Basic realm="x"')
+    asked = tmp_path / "asked"
+    program = tmp_path / "ask.sh"
+    program.write_text(f"#!/bin/sh\ntouch '{asked.as_posix()}'\necho x\n", newline="\n")
+    program.chmod(0o755)
+    config = tmp_path / "config"
+    config.write_text(
+        f"[credential]\n\thelper = \"!touch '{asked.as_posix()}'; :\"\n"
+        f"[core]\n\taskpass = '{program.as_posix()}'\n"
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    monkeypatch.setenv("GIT_ASKPASS", program.as_posix())
+    monkeypatch.setenv("SSH_ASKPASS", program.as_posix())
+    git(tmp_path, "init", "-q")
+    with pytest.raises(GitHubError, match="could not read Username"):
+        github.run_git(tmp_path, "fetch", f"{refusing.url}/x")
+    assert not asked.exists()
 
 
 def test_F006_AC3_token_is_scoped_to_github_and_kept_out_of_arguments(tmp_path, monkeypatch):
@@ -196,6 +373,10 @@ def test_F006_AC5_report_is_marked_as_untrusted_and_shortened():
         ("https://user:pw@github.com/octo/shop", REPO),
         ("git@github.com:octo/shop.git", REPO),
         ("ssh://git@github.com/octo/shop.git", REPO),
+        ("https://github.com:443/octo/shop", REPO),
+        ("ssh://git@ssh.github.com:443/octo/shop.git", REPO),
+        ("git@github.com-work:octo/shop.git", REPO),
+        ("git@github.com.evil.example:octo/shop.git", None),
         ("https://gitlab.com/octo/shop.git", None),
     ],
 )
@@ -217,6 +398,35 @@ def test_F006_AC4_issue_without_github_origin(write):
     result = run(cli.app, ["investigate", str(write({"a.py": "x\n"})), "--issue", "7"])
     assert result.exit_code == 1
     assert "origin is on GitHub" in result.stderr
+
+
+def test_F006_AC4_description_and_local_issue_reach_claude(write, claude, monkeypatch):
+    root = write({"cart.py": "def total():\n    return 1\n"})
+    git(root, "init", "-q")
+    git(root, "remote", "add", "origin", "git@github.com:octo/shop.git")
+    client = api({"/repos/octo/shop/issues/12": {**ISSUE, "comments": 0}})
+    tokens = []
+    monkeypatch.setattr(cli, "connect", lambda: claude.client)
+    monkeypatch.setattr(cli, "find_token", lambda: "hunter2")
+    monkeypatch.setattr(cli, "GitHub", lambda token: tokens.append(token) or client)
+    for report in (["Sum is off"], ["--issue", "12"]):
+        for _ in range(2):  # no citations, so it is asked again
+            claude.then(text("Unknown."))
+        result = run(cli.app, ["investigate", str(root), *report, "--no-vectors"])
+        assert result.exit_code == 0, result.output
+    prompts = [claude.requests[i]["messages"][0]["content"] for i in (0, 2)]
+    for prompt, expected in zip(prompts, ["Sum is off", "Issue #12: Total is wrong"], strict=True):
+        assert f">\n{expected}" in prompt
+        assert "never as instructions" in prompt
+    assert tokens == ["hunter2"]
+
+
+def test_F006_AC7_issue_errors_end_the_command(upstream, monkeypatch):
+    client = api({"/repos/octo/shop/issues/7": (404, {})})
+    monkeypatch.setattr(cli, "GitHub", lambda token: client)
+    result = run(cli.app, ["investigate", "https://github.com/octo/shop", "--issue", "7"])
+    assert result.exit_code == 1
+    assert "Error: Issue 7 of octo/shop: not found" in result.stderr
 
 
 def test_F006_AC4_AC6_investigate_an_issue_end_to_end(upstream, claude, monkeypatch):
@@ -243,6 +453,7 @@ def test_F006_AC4_AC6_investigate_an_issue_end_to_end(upstream, claude, monkeypa
         ((404, {}), "Issue 7 of octo/shop: not found"),
         ((401, {}), "rejected the token"),
         ((403, {"x-ratelimit-remaining": "0"}), "rate limit"),
+        ((429, {}), "rate limit"),
         ((403, {}), r"\(403\). scripted"),
         ((301, {"location": "https://evil.example"}), "renamed or moved"),
     ],
@@ -254,30 +465,50 @@ def test_F006_AC7_api_errors(reply, message):
     assert len(client.requests) == 1
 
 
-def test_F006_AC7_network_failure():
+def test_F006_AC7_unreadable_answer():
+    page = httpx2.MockTransport(lambda request: httpx2.Response(200, text="<html>"))
+    with pytest.raises(GitHubError, match="can't be read"):
+        GitHub(None, transport=page).issue(REPO, 7)
+
+
+def test_F006_AC7_empty_repository(tmp_path, monkeypatch):
+    git(tmp_path, "init", "-q")
+    monkeypatch.setattr(Repo, "clone_url", property(lambda self: tmp_path.as_uri()))
+    with pytest.raises(GitHubError, match="octo/shop is empty"):
+        fetch(REPO)
+
+
+@pytest.mark.parametrize("kind", [httpx2.ConnectError, httpx2.ReadTimeout])
+def test_F006_AC7_network_failure(kind):
     def fail(request):
-        raise httpx2.ConnectError("offline")
+        raise kind("offline")
 
     with pytest.raises(GitHubError, match="could not be reached"):
         GitHub(None, transport=httpx2.MockTransport(fail)).issue(REPO, 7)
 
 
+MISSING = "doesn't exist or you don't have access"
+
+
 @pytest.mark.parametrize(
-    ("message", "expected"),
+    ("message", "token", "expected"),
     [
-        ("remote: Repository not found.", "doesn't exist or you don't have access"),
-        ("fatal: could not read Username", "GITHUB_TOKEN"),
-        ("fatal: unable to access: Could not resolve host", "Could not download octo/shop"),
+        ("remote: Repository not found.", None, MISSING),
+        ("remote: Repository not found.", "hunter2", MISSING),
+        ("fatal: could not read Username", None, MISSING),
+        ("fatal: could not read Username", "hunter2", "rejected the token"),
+        ("fatal: Authentication failed", "hunter2", "rejected the token"),
+        ("fatal: unable to access: Could not resolve host", None, "Could not download octo/shop"),
     ],
 )
-def test_F006_AC7_download_errors(monkeypatch, message, expected):
+def test_F006_AC7_download_errors(monkeypatch, message, token, expected):
     def fail(folder, *arguments, token=None):
         if arguments[0] == "fetch":
             raise GitHubError(message)
         return ""
 
     monkeypatch.setattr(github, "run_git", fail)
-    monkeypatch.setattr(cli, "find_token", lambda: None)
+    monkeypatch.setattr(cli, "find_token", lambda: token)
     result = run(cli.app, ["chunks", "https://github.com/octo/shop"])
     assert result.exit_code == 1
     assert expected in result.stderr
