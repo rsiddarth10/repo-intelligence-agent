@@ -216,11 +216,13 @@ class GitHub:
         raise GitHubError(f"GitHub returned an error ({status}). {detail}".strip())
 
     def full_hash(self, repo: Repo, short: str) -> str | None:
-        """The hash of the commit that a shortened one stands for."""
+        """The hash of the commit that a shortened one stands for, or None if there is none."""
         try:
             return str(self.request("GET", f"/repos/{repo}/commits/{short}")["sha"])
-        except GitHubError:
-            return None
+        except GitHubError as error:
+            if str(error).startswith(("not found", "GitHub returned an error (422)")):
+                return None
+            raise  # such as the rate limit, which says nothing about the commit
 
     def issue(self, repo: Repo, number: int) -> Issue:
         base = f"/repos/{repo}/issues/{number}"

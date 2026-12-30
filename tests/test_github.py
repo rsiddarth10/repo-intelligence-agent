@@ -120,15 +120,17 @@ def test_F006_AC2_repository_of_a_running_hook_is_not_touched(
     assert {p: p.read_bytes() for p in mine.rglob("*") if p.is_file()} == before
 
 
-def test_F006_AC2_own_copy_is_restored_and_hooks_do_not_run(upstream):
+def test_F006_AC2_own_copy_is_restored_and_hooks_do_not_run(upstream, tmp_path):
+    ran = tmp_path / "hook_ran"  # outside the copy, which is cleaned after the checkout
     folder = fetch(REPO)
     (folder / "cart.py").write_text("damaged\n")
     (folder / "left_over.py").write_text("x = 1\n")
     hook = folder / ".git" / "hooks" / "post-checkout"
     hook.parent.mkdir(exist_ok=True)
-    hook.write_text("#!/bin/sh\ntouch hook_ran\n", newline="\n")
+    hook.write_text(f"#!/bin/sh\ntouch '{ran.as_posix()}'\n", newline="\n")
     hook.chmod(0o755)
     fetch(REPO)
+    assert not ran.exists()
     assert sorted(p.name for p in folder.iterdir()) == [".git", "cart.py", "old.py"]
     assert (folder / "cart.py").read_text().startswith("def total")
 
@@ -140,15 +142,22 @@ def test_F006_AC2_tags_and_commits(upstream, monkeypatch):
     git(upstream, "rm", "-q", "old.py")
     git(upstream, "commit", "-qm", "two")
     route = f"/repos/octo/shop/commits/{commit[:7]}"
-    monkeypatch.setattr(github, "GitHub", lambda token: api({route: {"sha": commit}}))
+    tokens = []
+    routes = {route: {"sha": commit}}
+    monkeypatch.setattr(github, "GitHub", lambda token: tokens.append(token) or api(routes))
     for ref in ("v1.0", commit, commit[:7]):
         assert (fetch(REPO) / "old.py").exists() is False
-        assert (fetch(REPO, ref) / "old.py").exists()
-    monkeypatch.setattr(
-        github, "GitHub", lambda token: api({"/repos/octo/shop/commits/abcdef1": (422, {})})
-    )
-    with pytest.raises(GitHubError, match="no branch, tag or commit called abcdef1"):
-        fetch(REPO, "abcdef1")
+        assert (fetch(REPO, ref, "hunter2") / "old.py").exists()
+    assert tokens == ["hunter2"]
+    for refusal, message in [
+        ((422, {}), "no branch, tag or commit called"),
+        ((404, {}), "no branch, tag or commit called"),
+        ((403, {"x-ratelimit-remaining": "0"}), "rate limit was reached"),
+        ((500, {}), r"returned an error \(500\)"),
+    ]:
+        routes[route] = refusal
+        with pytest.raises(GitHubError, match=message):
+            fetch(REPO, commit[:7])
 
 
 @pytest.mark.parametrize(
@@ -278,7 +287,7 @@ def test_F006_AC7_git_never_asks_for_a_password(server, tmp_path, monkeypatch):
     config = tmp_path / "config"
     config.write_text(
         f"[credential]\n\thelper = \"!touch '{asked.as_posix()}'; :\"\n"
-        f"[core]\n\taskpass = '{program.as_posix()}'\n"
+        f"[core]\n\taskpass = {program.as_posix()}\n"
     )
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
     monkeypatch.setenv("GIT_ASKPASS", program.as_posix())
@@ -287,6 +296,24 @@ def test_F006_AC7_git_never_asks_for_a_password(server, tmp_path, monkeypatch):
     with pytest.raises(GitHubError, match="could not read Username"):
         github.run_git(tmp_path, "fetch", f"{refusing.url}/x")
     assert not asked.exists()
+
+
+def test_F006_AC7_ways_to_ask_are_switched_off(tmp_path, monkeypatch):
+    seen = {}
+
+    def record(command, **options):
+        seen.update(options["env"])
+        return subprocess.CompletedProcess(command, 0, b"", b"")
+
+    monkeypatch.setattr(github.subprocess, "run", record)
+    github.run_git(tmp_path, "fetch")
+    assert seen["GIT_TERMINAL_PROMPT"] == "0"
+    assert "BatchMode=yes" in seen["GIT_SSH_COMMAND"]
+    settings = {
+        seen[f"GIT_CONFIG_KEY_{i}"]: seen[f"GIT_CONFIG_VALUE_{i}"]
+        for i in range(int(seen["GIT_CONFIG_COUNT"]))
+    }
+    assert settings["core.longpaths"] == "true"
 
 
 def test_F006_AC3_token_is_scoped_to_github_and_kept_out_of_arguments(tmp_path, monkeypatch):
@@ -345,7 +372,7 @@ def test_F006_AC5_issue_with_comments():
     assert issue == Issue(7, "Total is wrong", "Shows 1.", [("ann", "Me too."), ("unknown", "")])
     assert client.requests[0].headers["authorization"] == "Bearer hunter2"
     report = issue_report(issue)
-    assert "Issue #7: Total is wrong" in report
+    assert "Issue #7: Total is wrong\n\nShows 1.\n\n" in report
     assert "Comment by ann:\nMe too." in report
 
 
