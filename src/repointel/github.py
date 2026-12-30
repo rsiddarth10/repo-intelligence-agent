@@ -71,7 +71,7 @@ def find_token() -> str | None:
     return None
 
 
-def run_git(folder: Path, *arguments: str, token: str | None = None) -> str:
+def run_git(folder: Path, *arguments: str, token: str | None = None, strip: bool = True) -> str:
     """Run git on a repository without prompting, running hooks, or exposing the token."""
     git = find_program("git")
     if git is None:
@@ -104,7 +104,8 @@ def run_git(folder: Path, *arguments: str, token: str | None = None) -> str:
     )
     if result.returncode != 0:
         raise GitHubError(result.stderr.decode("utf-8", "replace").strip() or "git failed.")
-    return result.stdout.decode("utf-8", "replace").strip()
+    output = result.stdout.decode("utf-8", "replace")
+    return output.strip() if strip else output
 
 
 def fetch(repo: Repo, ref: str | None = None, token: str | None = None) -> Path:

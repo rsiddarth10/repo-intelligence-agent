@@ -1,4 +1,11 @@
 {
   "title": "Proposed fixes with generated tests",
-  "status": "spec"
+  "status": "shipped",
+  "approvedSpec": "27c56a188d25130b",
+  "check": {
+    "passed": true,
+    "fingerprint": "3986b4507caf5407",
+    "at": "2026-12-30T16:56:35.840Z"
+  },
+  "shippedAt": "2026-12-30T17:00:22.975Z"
 }

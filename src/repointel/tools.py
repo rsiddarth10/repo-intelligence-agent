@@ -22,7 +22,7 @@ class ToolError(Exception):
     """The call can't be answered; the message is meant for the model."""
 
 
-def _tool(name: str, description: str, **parameters: tuple[str, str]) -> dict[str, Any]:
+def tool(name: str, description: str, **parameters: tuple[str, str]) -> dict[str, Any]:
     return {
         "name": name,
         "description": description,
@@ -39,37 +39,37 @@ def _tool(name: str, description: str, **parameters: tuple[str, str]) -> dict[st
 
 
 TOOLS = [
-    _tool(
+    tool(
         "search_code",
         "Search the repository by keyword and meaning. Best first step when you don't know where"
         " something is. Returns the most relevant excerpts.",
         query=("string", "What the code does, or identifiers it is likely to contain."),
     ),
-    _tool(
+    tool(
         "find_text",
         "Find every line containing an exact piece of text, ignoring case. Use it for error"
         " messages, configuration keys and string literals.",
         text=("string", "The text to find. Not a pattern."),
     ),
-    _tool(
+    tool(
         "read_file",
         f"Read a range of lines from a file, at most {MAX_READ_LINES} at a time.",
         path=("string", "Path relative to the repository root."),
         start=("integer", "First line, counting from 1."),
         end=("integer", "Last line, inclusive."),
     ),
-    _tool(
+    tool(
         "find_symbol",
         "Show where a function, method, class or type is defined and every place that uses it."
         " Use it to follow calls in either direction.",
         symbol=("string", "A name such as total or Cart.total."),
     ),
-    _tool(
+    tool(
         "file_dependencies",
         "Show which files a file imports, and which files depend on it directly or indirectly.",
         path=("string", "Path relative to the repository root."),
     ),
-    _tool(
+    tool(
         "list_files",
         "List indexed files whose path matches a pattern.",
         pattern=("string", "Such as *.py, src/api/*, or * for everything."),
@@ -94,6 +94,7 @@ def visible(line: str) -> str:
 class CodeTools:
     def __init__(self, index: Index, embedder: Embedder | None = None) -> None:
         self.index = index
+        self.definitions = TOOLS
         self.embedder = embedder
         self.graph = Graph(index.db)
         # Every line the model has been shown, as it was then: path -> line number -> text.
@@ -109,10 +110,10 @@ class CodeTools:
 
     def run(self, name: str, arguments: object) -> str:
         """Run a tool the model asked for. Raises ToolError for anything it got wrong."""
-        tool = next((t for t in TOOLS if t["name"] == name), None)
-        if tool is None:
+        definition = next((t for t in self.definitions if t["name"] == name), None)
+        if definition is None:
             raise ToolError(f"There is no tool called {name}.")
-        properties = tool["input_schema"]["properties"]
+        properties = definition["input_schema"]["properties"]
         if not isinstance(arguments, dict) or arguments.keys() != properties.keys():
             raise ToolError(f"{name} takes exactly these arguments: {', '.join(properties)}.")
         for key, value in arguments.items():

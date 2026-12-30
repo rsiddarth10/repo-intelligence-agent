@@ -13,16 +13,20 @@ import typer
 
 from repointel import __version__
 from repointel.agent import Agent, Usage, connect, explain_api_error
+from repointel.changes import ChangeTools
 from repointel.chunking import chunk_file
 from repointel.discover import DiscoveryError, source_files
 from repointel.embedding import Embedder, LocalEmbedder, ModelUnavailable
 from repointel.evidence import CheckedAnswer, answer
+from repointel.fix import Fix, propose_fix
 from repointel.github import GitHub, GitHubError, fetch, find_token, origin, parse_url
 from repointel.graph import Graph
 from repointel.index import Index, IndexUpdate, default_index_path
 from repointel.investigate import investigation_prompt, issue_report
+from repointel.pull_request import base_branch, open_pull_request
 from repointel.search import search as run_search
 from repointel.tools import CodeTools
+from repointel.workspace import Run, Workspace
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
 
@@ -207,6 +211,10 @@ class Effort(StrEnum):
 EffortOption = Annotated[Effort, typer.Option(help="How much Claude thinks. Higher costs more.")]
 
 JsonOption = Annotated[bool, typer.Option("--json", help="Print the result as JSON.")]
+BugArgument = Annotated[
+    str | None, typer.Argument(help="What goes wrong, or use --issue.", show_default=False)
+]
+IssueOption = Annotated[int | None, typer.Option(min=1, help="A GitHub issue number.")]
 EXCERPT_LINES = 8
 
 
@@ -226,17 +234,20 @@ def _step(step: str) -> None:
     typer.echo(f"  {step[:200]}", err=True)
 
 
-def _print_answer(checked: CheckedAnswer, usage: Usage, as_json: bool) -> None:
-    if as_json:
-        evidence = [vars(e.citation) | {"code": e.code} for e in checked.evidence]
-        report = {
-            "answer": checked.text,
-            "evidence": evidence,
-            "problems": checked.problems,
-            "usage": vars(usage),
-        }
-        typer.echo(json.dumps(report, indent=2, ensure_ascii=False))
-        return
+def _as_dict(checked: CheckedAnswer) -> dict[str, object]:
+    evidence = [vars(e.citation) | {"code": e.code} for e in checked.evidence]
+    return {"answer": checked.text, "evidence": evidence, "problems": checked.problems}
+
+
+def _print_json(report: dict[str, object]) -> None:
+    typer.echo(json.dumps(report, indent=2, ensure_ascii=False))
+
+
+def _print_usage(usage: Usage) -> None:
+    typer.echo(f"{usage.input_tokens} tokens in, {usage.output_tokens} out", err=True)
+
+
+def _print_answer(checked: CheckedAnswer) -> None:
     typer.echo(checked.text)
     if checked.evidence:
         typer.echo(
@@ -253,7 +264,14 @@ def _print_answer(checked: CheckedAnswer, usage: Usage, as_json: bool) -> None:
         typer.echo("\nNOT VERIFIED:")
         for problem in checked.problems:
             typer.echo(f"  {problem}")
-    typer.echo(f"{usage.input_tokens} tokens in, {usage.output_tokens} out", err=True)
+
+
+def _report_answer(checked: CheckedAnswer, usage: Usage, as_json: bool) -> None:
+    if as_json:
+        _print_json(_as_dict(checked) | {"usage": vars(usage)})
+    else:
+        _print_answer(checked)
+        _print_usage(usage)
 
 
 @app.command()
@@ -269,10 +287,14 @@ def ask(
     with _open_index(path, no_vectors, ref) as (opened, embedder, _), _claude_errors():
         tools = CodeTools(opened, embedder)
         agent = Agent(connect(), tools, effort=effort, on_step=_step)
-        _print_answer(answer(agent, question), agent.usage, as_json)
+        _report_answer(answer(agent, question), agent.usage, as_json)
 
 
-def _report_from_issue(path: str, number: int) -> str:
+def _bug_report(path: str, bug: str | None, number: int | None) -> str:
+    if (number is None) == (not (bug or "").strip()):
+        raise _fail("Describe the bug or give --issue, one of the two.")
+    if number is None:
+        return bug or ""
     repo = origin(Path(path)) if Path(path).is_dir() else parse_url(path)
     if repo is None:
         raise _fail("--issue needs a GitHub URL, or a folder whose origin is on GitHub.")
@@ -285,18 +307,155 @@ def _report_from_issue(path: str, number: int) -> str:
 @app.command()
 def investigate(
     path: RepoPath,
-    bug: Annotated[str | None, typer.Argument(help="What goes wrong, or use --issue.")] = None,
-    issue: Annotated[int | None, typer.Option(min=1, help="A GitHub issue number.")] = None,
+    bug: BugArgument = None,
+    issue: IssueOption = None,
     effort: EffortOption = Effort.high,
     no_vectors: NoVectors = False,
     ref: RefOption = None,
     as_json: JsonOption = False,
 ) -> None:
     """Find the root cause of a bug. Sends the excerpts it reads to the Claude API."""
-    if (issue is None) == (not (bug or "").strip()):
-        raise _fail("Describe the bug or give --issue, one of the two.")
-    report = _report_from_issue(path, issue) if issue is not None else bug or ""
+    report = _bug_report(path, bug, issue)
     with _open_index(path, no_vectors, ref) as (opened, embedder, _), _claude_errors():
         agent = Agent(connect(), CodeTools(opened, embedder), effort=effort, on_step=_step)
         checked = answer(agent, investigation_prompt(report))
-        _print_answer(checked, agent.usage, as_json)
+        _report_answer(checked, agent.usage, as_json)
+
+
+def _print_fix(fix: Fix) -> None:
+    _print_answer(fix.cause)
+    if not fix.changes:
+        return
+    typer.echo(f"\nProposed fix\n\n{fix.description}\n\n{fix.patch}")
+    checked = fix.verification
+    if checked is None and fix.interrupted:
+        typer.echo("NOT VERIFIED: the tests did not finish.")
+    elif checked is None:
+        typer.echo("NOT VERIFIED: the tests were not run. Use --test-command to run them.")
+    elif checked.problem:
+        typer.echo(f"NOT VERIFIED: {checked.problem}\n\n{checked.output}")
+    else:
+        typer.echo(f"Verified: `{checked.command}` fails without the fix and passes with it.")
+
+
+@app.command()
+def fix(
+    path: RepoPath,
+    bug: BugArgument = None,
+    issue: IssueOption = None,
+    test_command: Annotated[
+        str | None,
+        typer.Option(
+            help="Command that runs the tests. RUNS THE REPOSITORY'S CODE with your rights, in a"
+            " temporary copy. {tests} stands for the new test files."
+        ),
+    ] = None,
+    setup_command: Annotated[
+        str | None,
+        typer.Option(help="Command to run once in the copy first, such as npm ci."),
+    ] = None,
+    pr: Annotated[
+        bool, typer.Option("--pr", help="Open a verified fix as a draft pull request.")
+    ] = False,
+    output: Annotated[
+        Path | None, typer.Option("--output", "-o", help="Save the patch to this file.")
+    ] = None,
+    effort: EffortOption = Effort.high,
+    no_vectors: NoVectors = False,
+    ref: RefOption = None,
+    as_json: JsonOption = False,
+) -> None:
+    """Propose a tested fix for a bug as a patch. Your files are not changed."""
+    repo = None if Path(path).is_dir() else parse_url(path)
+    if pr and repo is None:
+        raise _fail("--pr needs a GitHub URL instead of a folder.")
+    if test_command is not None and not test_command.strip():
+        raise _fail("--test-command is empty.")
+    if pr and not test_command:
+        raise _fail("--pr needs --test-command, because only a verified fix is published.")
+    if setup_command and not test_command:
+        raise _fail("--setup-command only makes sense with --test-command.")
+    if output and (output.is_dir() or not output.resolve().parent.is_dir()):
+        raise _fail(f"The patch can't be saved as {output}.")
+    report = _bug_report(path, bug, issue)
+    token = base = None
+    if pr and repo:
+        with _github_errors():
+            token = find_token()
+            if token is None:
+                raise _fail("--pr needs GITHUB_TOKEN, or a sign-in with `gh auth login`.")
+            base = base_branch(GitHub(token), repo, ref)
+    with (
+        _github_errors(),
+        _open_index(path, no_vectors, ref) as (opened, embedder, _),
+        Workspace(opened.root) as workspace,
+    ):
+        if setup_command:
+            _require_success(workspace.set_up(setup_command), "The setup command failed")
+        if test_command and "{tests}" not in test_command:
+            _step("running the tests on the unchanged code")
+            _require_success(
+                workspace.run(test_command),
+                "The test command already fails on the unchanged code",
+            )
+        with _claude_errors():
+            tools = ChangeTools(opened, embedder)
+            agent = Agent(connect(), tools, effort=effort, on_step=_step, max_rounds=60)
+            prompt = investigation_prompt(report)
+            result = propose_fix(agent, tools, prompt, workspace, test_command)
+        # Problems from here on are reported last, so that the fix isn't lost.
+        url = failure = None
+        if not as_json:
+            _print_fix(result)
+        if output and result.changes:
+            try:
+                output.write_text(result.patch, encoding="utf-8", newline="\n")
+            except OSError as error:
+                failure = f"The patch can't be saved as {output}: {error}"
+        if repo and base and result.verified:
+            subject = report.split("\n", 1)[0]
+            title = "Fix: " + (subject.partition(": ")[2] if issue is not None else subject)
+            try:
+                url = open_pull_request(
+                    GitHub(token), repo, opened.root, base, result, title, issue, token
+                )
+            except (GitHubError, OSError) as error:
+                failure = str(error)
+        if as_json:
+            verification = vars(result.verification) if result.verification else None
+            _print_json(
+                {
+                    "cause": _as_dict(result.cause),
+                    "description": result.description,
+                    "patch": result.patch,
+                    "verified": result.verified,
+                    "verification": verification,
+                    "pull_request": url,
+                    "usage": vars(agent.usage),
+                }
+            )
+        else:
+            if url:
+                typer.echo(f"Draft pull request: {url}")
+            _print_usage(agent.usage)
+    if failure:
+        raise _fail(failure)
+    if result.interrupted:
+        with _github_errors(), _claude_errors():
+            raise result.interrupted
+    if test_command and not result.verified:
+        raise typer.Exit(1)
+
+
+@contextmanager
+def _github_errors() -> Iterator[None]:
+    """The same for GitHub, git, and files that can't be read or written."""
+    try:
+        yield
+    except (GitHubError, OSError) as error:
+        raise _fail(str(error)) from error
+
+
+def _require_success(done: Run, message: str) -> None:
+    if not done.passed:
+        raise _fail(f"{message}:\n{done.output}")
