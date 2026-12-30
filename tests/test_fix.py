@@ -19,7 +19,7 @@ from repointel.github import GitHub, GitHubError, Issue, Repo, fetch, run_git
 from repointel.index import Index
 from repointel.pull_request import base_branch, open_pull_request
 from repointel.tools import ToolError
-from repointel.workspace import Workspace
+from repointel.workspace import Run, Workspace
 
 run = CliRunner().invoke
 
@@ -231,6 +231,46 @@ def test_F007_AC2_links_made_by_the_setup_are_not_written_through(repo, tmp_path
         workspace.apply({"file.py": b"x\n"})
         workspace.apply({})
     assert [(p.name, p.read_text()) for p in outside.iterdir()] == [("a.py", "mine\n")]
+
+
+@pytest.mark.parametrize("name", ["folder", "_original"])
+def test_F007_AC2_a_link_in_place_of_the_copy_is_not_followed(repo, tmp_path, name):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "a.py").write_text("mine\n")
+    with Workspace(repo) as workspace:
+        replaced = getattr(workspace, name)
+        replaced.rename(replaced.parent / "moved")
+        if sys.platform == "win32":
+            import _winapi
+
+            _winapi.CreateJunction(str(outside), str(replaced))
+        else:
+            replaced.symlink_to(outside)
+        with pytest.raises(OSError, match="with a link"):
+            workspace.apply({})
+        workspace.run = lambda *_: Run(True, "")
+        with pytest.raises(OSError, match="with a link"):
+            workspace.set_up("x")
+    assert [(p.name, p.read_text()) for p in outside.iterdir()] == [("a.py", "mine\n")]
+    assert not workspace.folder.parent.exists()
+
+
+def test_F007_AC2_closing_removes_all_it_can(repo, monkeypatch):
+    with Workspace(repo) as workspace:
+        unlink = os.unlink
+
+        def stuck(path, **options):
+            if os.path.basename(path) == "cart.py":
+                raise PermissionError("in use")
+            unlink(path, **options)
+
+        monkeypatch.setattr(os, "unlink", stuck)
+    left = [p.name for p in workspace.folder.parent.rglob("*") if p.is_file()]
+    monkeypatch.undo()
+    workspace.close()
+    assert set(left) == {"cart.py"}
+    assert not workspace.folder.parent.exists()
 
 
 def test_F007_AC2_each_proposal_starts_from_the_original(repo):

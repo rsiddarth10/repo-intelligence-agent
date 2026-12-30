@@ -72,17 +72,25 @@ class Workspace:
         self.close()
 
     def close(self) -> None:
-        with suppress(OSError):  # a leftover in the temporary folder is harmless
+        def ignore(function: object, path: str, _: object) -> None:
+            with suppress(OSError):  # go on, so that as little as possible is left
+                _unlink(path)
+
+        try:
             _remove_folder(self._parent)
+        except OSError:  # such as a file that a leftover process holds open
+            shutil.rmtree(self._parent, onerror=ignore)
 
     def set_up(self, command: str) -> Run:
         """Run a command whose results every later run starts from."""
         done = self.run(command)
+        self._require_real_folders()
         _mirror(self.folder, self._original)
         return done
 
     def apply(self, changes: dict[str, bytes]) -> None:
         """Make the copy equal to the original plus exactly these changes."""
+        self._require_real_folders()
         _mirror(self._original, self.folder)
         self._changed = list(changes)
         for path, content in changes.items():
@@ -98,6 +106,12 @@ class Workspace:
             target.write_bytes(content)
             if mode is not None:
                 target.chmod(mode | stat.S_IWUSR)
+
+    def _require_real_folders(self) -> None:
+        """Resetting deletes files, so stop if a command put a link in the place of the copy."""
+        parent = self._parent.resolve()
+        if any(is_linked(parent, folder.name) for folder in (self.folder, self._original)):
+            raise OSError("The command replaced the temporary copy with a link.")
 
     def patch(self) -> str:
         """The applied changes as a patch for `git apply`."""
