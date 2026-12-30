@@ -463,4 +463,4 @@ def test_F001_AC6_chunks_command_prints_locations(tmp_path):
 def test_F001_AC6_chunks_command_rejects_a_missing_folder(tmp_path):
     result = CliRunner().invoke(app, ["chunks", str(tmp_path / "nope")])
     assert result.exit_code == 1
-    assert "is not a folder" in result.stderr
+    assert "is not a folder or" in result.stderr

@@ -1,4 +1,11 @@
 {
   "title": "GitHub integration and bug investigation",
-  "status": "spec"
+  "status": "shipped",
+  "approvedSpec": "42d403a7b27a978f",
+  "check": {
+    "passed": true,
+    "fingerprint": "503e220f99652704",
+    "at": "2026-12-30T16:00:07.596Z"
+  },
+  "shippedAt": "2026-12-30T16:02:51.059Z"
 }

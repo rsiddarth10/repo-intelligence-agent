@@ -20,3 +20,21 @@ def find_program(name: str) -> str | None:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
     return None
+
+
+_KEPT = ("GIT_SSL_", "GIT_AUTHOR_", "GIT_COMMITTER_", "GIT_HTTP_", "GIT_EXEC_PATH",
+         "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM")  # fmt: skip
+
+
+def git_environment() -> dict[str, str]:
+    """The environment for running git on a folder of our choice.
+
+    Inside a git hook, variables such as GIT_DIR and GIT_INDEX_FILE point git at another
+    repository than the folder it is started in. Others make it print or log what it sends.
+    """
+    kept = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.upper().startswith("GIT_") or name.upper().startswith(_KEPT)
+    }
+    return {**kept, "LC_ALL": "C"}
