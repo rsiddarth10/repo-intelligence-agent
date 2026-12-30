@@ -1,4 +1,5 @@
 import json
+import time
 
 import pytest
 from typer.testing import CliRunner
@@ -68,6 +69,19 @@ def test_F005_AC1_only_lines_that_exist_and_were_shown_count(code, citation, pro
         ("tax.py:1 and 4-5", ["tax.py:1", "tax.py:4-5"]),
         ("(tax.py:1, 4)", ["tax.py:1", "tax.py:4"]),
         ("tax.py:4, 9 times", ["tax.py:4"]),
+        ("tax.py:1, 2 and 4.", ["tax.py:1", "tax.py:2", "tax.py:4"]),
+        ("`tax.py:1, 2 and 4`", ["tax.py:1", "tax.py:2", "tax.py:4"]),
+        ("tax.py:1-2, 3 and 4-5 agree", ["tax.py:1-2", "tax.py:3", "tax.py:4-5"]),
+        ("tax.py:1, 2, 3, and 4", ["tax.py:1", "tax.py:2", "tax.py:3", "tax.py:4"]),
+        ("tax.py:1 & 4", ["tax.py:1", "tax.py:4"]),
+        ("`tax.py:1`, `4-5`", ["tax.py:1", "tax.py:4-5"]),
+        ("`tax.py:1` and `:4`", ["tax.py:1", "tax.py:4"]),
+        ("`tax.py:1` and `4` more", ["tax.py:1"]),
+        ("tax.py:4 to 5", ["tax.py:4-5"]),
+        ("tax.py:4 - 5", ["tax.py:4-5"]),
+        ("tax.py:4 - 5 rates apply", ["tax.py:4"]),
+        ("tax.py:4\u20145", ["tax.py:4-5"]),
+        ("**tax.py**:4", ["tax.py:4"]),
         ("`tax.py:1; tax.py:4`", ["tax.py:1", "tax.py:4"]),
         ("`tax.py`:4-5", ["tax.py:4-5"]),
         ("[tax.py](tax.py#L4-L5)", ["tax.py:4-5"]),
@@ -108,6 +122,8 @@ def test_F005_AC1_paths_with_unusual_characters(write, path, form):
     [
         ("- tax.py:4-99: VAT", ["tax.py:4-99: the file has"]),
         ("tax.py:4-5, 80-99.", ["tax.py:80-99: the file has"]),
+        ("tax.py:1, 4 and 99.", ["tax.py:99: the file has"]),
+        ("`tax.py:1-2, 3 and 80-99`", ["tax.py:80-99: the file has"]),
         ("`tax.py:4, a/b.py:99`", ["a/b.py:99: there is no"]),
         ("[x](gone.py:3)", ["gone.py:3: there is no"]),
         ("app/[id]/gone.ts:3", ["app/[id]/gone.ts:3: there is no"]),
@@ -157,6 +173,13 @@ def test_F005_AC2_first_answer_survives_a_failed_correction(code, claude):
     claude.then(text("`gone.py:3`")).then(text(""), stop="refusal")
     checked = answer(Agent(claude.client, code), "Rate?")
     assert (checked.text, len(checked.problems)) == ("`gone.py:3`", 1)
+
+
+def test_F005_AC1_long_answers_are_checked_quickly(code):
+    began = time.monotonic()
+    check("tax.py:1 and more, " * 5000, code)
+    check("tax.py:1" + ", 2" * 20000 + " x" * 20000, code)
+    assert time.monotonic() - began < 10
 
 
 def test_F005_AC2_verified_answer_is_not_sent_back(code, claude):

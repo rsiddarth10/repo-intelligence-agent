@@ -8,21 +8,28 @@ from repointel.agent import Agent, AgentError
 from repointel.parsing import LANGUAGE_BY_SUFFIX
 from repointel.tools import CodeTools, ToolError, visible
 
-_RANGE = r"L?\d++(?:[-\u2013]L?\d++)?+(?!\w)"
-# In running text a further number counts only as a range or at the end of a phrase, so that
+_NUMBER = r"L?\d++(?!\w)"
+_END = r"(?=[`*),.;:\]]|\s*$)"  # the end of a phrase
+_DASH = r"[-\u2013\u2014]"
+_RANGE = rf"L?\d++(?:{_DASH}{_NUMBER}| to {_NUMBER}| {_DASH} {_NUMBER}{_END})"
+_AND = r"(?:,? and |,? & |[,;&] ?)"
+# In running text a further number counts only as a range or at the end of a list, so that
 # `a.py:4, 5 times` cites one line.
 _FURTHER = (
-    r"(?:,? and |[,;&] ?)(?:L?\d++[-\u2013]L?\d++(?!\w)|L?\d++(?=[`),.;\]]|\s*$))(?![\w/]|\.\w)"
+    rf"{_AND}(?:{_RANGE}|{_NUMBER}(?={_AND}L?\d|[`),.;\]]|\s*$))(?![\w/]|\.\w)"
+    rf"|`(?:{_AND}| )`(?::(?:{_RANGE}|{_NUMBER})|{_RANGE})(?=`)"  # `a.py:4`, `:8-9`
 )
-_PLACES = re.compile(rf"`?(?::|#(?=L))({_RANGE}(?:{_FURTHER})*)", re.MULTILINE)
-_NUMBERS = re.compile(r"(\d+)(?:[-\u2013]L?(\d+))?")
+_PLACES = re.compile(rf"[`*]*(?::|#(?=L))((?:{_RANGE}|{_NUMBER})(?:{_FURTHER})*)", re.MULTILINE)
+_NUMBERS = re.compile(rf"(\d+)(?:(?: ?{_DASH} ?| to )L?(\d+))?")
 _FILE_TYPES = {
     *LANGUAGE_BY_SUFFIX, ".md", ".txt", ".json", ".toml", ".yaml", ".yml", ".xml", ".ini", ".cfg",
     ".html", ".css", ".scss", ".vue", ".svelte", ".sh", ".sql", ".rb", ".rs", ".php", ".cs", ".c",
     ".h", ".cc", ".cpp", ".hpp", ".kt", ".swift", ".scala",
 }  # fmt: skip
 _FILE_NAMES = {"dockerfile", "makefile", ".env", ".gitignore"}
-_PRODUCTS = {"node.js", "next.js", "vue.js"}  # as in `Node.js:18`
+_PRODUCTS = {"node.js", "next.js", "vue.js", "react.js", "express.js"}  # as in `Node.js:18`
+
+MAX_PATH = 300
 
 RETRY = """\
 Some of your evidence could not be verified:
@@ -64,7 +71,8 @@ def citations(text: str, tools: CodeTools) -> list[Citation]:
     types = _FILE_TYPES | {PurePosixPath(path).suffix.lower() for path in files} - {""}
     found = []
     for match in _PLACES.finditer(text):
-        path = _path_before(text[: match.start()].rpartition("\n")[2], files, types)
+        before = text[max(0, match.start() - MAX_PATH) : match.start()].rpartition("\n")[2]
+        path = _path_before(before, files, types)
         if path:
             for start, end in _NUMBERS.findall(match[1]):
                 found.append(Citation(path, int(start), int(end or start)))
@@ -75,7 +83,7 @@ def _path_before(text: str, files: set[str], types: set[str]) -> str:
     """The path that a text ends with, or nothing for `example.com`, `redis` or `12`."""
     text = text.replace("\\", "/")
     # Names can contain spaces and brackets, so look for files that exist first.
-    for start in range(max(0, len(text) - 400), len(text)):
+    for start in range(len(text)):
         if start and re.match(r"[\w./-]", text[start - 1]):
             continue
         if (path := text[start:].removeprefix("./")) in files:
