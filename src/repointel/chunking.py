@@ -1,8 +1,9 @@
 """Split files into chunks that follow the structure of the code."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 
 from repointel.parsing import Symbol, iter_definitions, language_of, parse
+from repointel.references import Binding, Import, Use, extract
 
 MAX_LINES = 120
 # A class up to this size is more useful whole than cut into its methods.
@@ -27,6 +28,9 @@ class ParsedFile:
     language: str | None
     symbols: list[Symbol]
     chunks: list[Chunk]
+    imports: list[Import] = field(default_factory=list)
+    uses: list[Use] = field(default_factory=list)
+    bindings: list[Binding] = field(default_factory=list)
 
 
 def split_lines(source: bytes) -> list[str]:
@@ -70,8 +74,16 @@ def _split_point(symbols: list[Symbol], first: int, last: int) -> int:
 def chunk_file(path: str, source: bytes) -> ParsedFile:
     lines = split_lines(source)
     language = language_of(path)
-    definitions = iter_definitions(parse(language, source), source) if language else ()
-    symbols = [symbol for _, symbol in definitions]
+    symbols: list[Symbol] = []
+    imports: list[Import] = []
+    uses: list[Use] = []
+    bindings: list[Binding] = []
+    if language:
+        root = parse(language, source)
+        definitions = list(iter_definitions(root, source))
+        symbols = [symbol for _, symbol in definitions]
+        imports, uses, bindings, local = extract(language, root, definitions)
+        symbols = [replace(s, is_local=True) if s in local else s for s in symbols]
     owners = _owners(symbols, len(lines))
     chunks: list[Chunk] = []
 
@@ -109,7 +121,7 @@ def chunk_file(path: str, source: bytes) -> ParsedFile:
         add(start, unit.end, unit.kind, unit.qualname)
         next_line = max(next_line, unit.end + 1)
     add_gap(next_line, len(lines))
-    return ParsedFile(path, language, symbols, chunks)
+    return ParsedFile(path, language, symbols, chunks, imports, uses, bindings)
 
 
 def _label(owner: Symbol | None, language: str | None) -> tuple[str, str]:

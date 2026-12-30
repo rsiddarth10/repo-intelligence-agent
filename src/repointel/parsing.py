@@ -70,6 +70,7 @@ class Symbol:
     start: int
     end: int
     signature: str
+    is_local: bool = False  # only usable in its own block, or a member of some object
 
 
 def language_of(path: str) -> str | None:
@@ -236,7 +237,8 @@ def iter_definitions(root: Node, source: bytes) -> Iterator[tuple[Node, Symbol]]
                 prefix, _, name = name.rpartition(".")
                 owner = f"{owner}.{prefix}" if owner else prefix
                 in_class = name != "exports"
-            if kind == "function" and in_class:
+            in_object = node.type == "pair" or (parent is not None and parent.type == "object")
+            if kind == "function" and (in_class or in_object):
                 kind = "method"
             qualname = f"{owner}.{name}" if owner else name
             outer = _outer(node, wrappers)

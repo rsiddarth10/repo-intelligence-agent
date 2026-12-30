@@ -5,7 +5,7 @@ import re
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Self
 
 import numpy as np
@@ -13,10 +13,11 @@ import numpy as np
 from repointel.chunking import Chunk, chunk_file
 from repointel.discover import source_files
 from repointel.embedding import Embedder, Vectors, cache_home
+from repointel.graph import Resolver
 from repointel.parsing import Symbol
 
 # Increase when the tables or the way files are chunked change; old indexes are then rebuilt.
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "6"
 EMBED_BATCH = 64
 
 SCHEMA = """
@@ -24,10 +25,32 @@ CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE files (path TEXT PRIMARY KEY, sha TEXT NOT NULL, language TEXT);
 CREATE TABLE symbols (
     path TEXT NOT NULL, name TEXT NOT NULL, qualname TEXT NOT NULL, kind TEXT NOT NULL,
-    start INTEGER NOT NULL, "end" INTEGER NOT NULL, signature TEXT NOT NULL
+    start INTEGER NOT NULL, "end" INTEGER NOT NULL, signature TEXT NOT NULL,
+    is_local INTEGER NOT NULL
 );
 CREATE INDEX symbols_by_path ON symbols (path);
 CREATE INDEX symbols_by_name ON symbols (name);
+CREATE TABLE imports (
+    path TEXT NOT NULL, line INTEGER NOT NULL, module TEXT NOT NULL, names TEXT NOT NULL
+);
+CREATE INDEX imports_by_path ON imports (path);
+CREATE TABLE links (
+    path TEXT NOT NULL, line INTEGER NOT NULL, module TEXT NOT NULL, target TEXT,
+    part TEXT NOT NULL  -- the name imported from the module, where that is a file itself
+);
+CREATE TABLE bindings (
+    path TEXT NOT NULL, local TEXT NOT NULL, module TEXT NOT NULL, original TEXT NOT NULL,
+    scope TEXT NOT NULL
+);
+CREATE INDEX bindings_by_path ON bindings (path);
+CREATE INDEX links_by_path ON links (path);
+CREATE INDEX links_by_target ON links (target);
+CREATE TABLE uses (
+    path TEXT NOT NULL, line INTEGER NOT NULL, name TEXT NOT NULL, is_call INTEGER NOT NULL,
+    scope TEXT NOT NULL, access TEXT NOT NULL, holder TEXT NOT NULL
+);
+CREATE INDEX uses_by_path ON uses (path);
+CREATE INDEX uses_by_name ON uses (name);
 CREATE TABLE chunks (
     -- Ids are never reused: a slow embedding run must not write to a chunk added since.
     id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL, start INTEGER NOT NULL, "end" INTEGER NOT NULL,
@@ -136,6 +159,8 @@ class Index:
             removed = known.keys() - seen
             for path in removed:
                 self._remove(path)
+            if changed or removed:
+                self._link()
         embedded = self._embed(embedder, progress) if embedder else 0
         if changed or removed or embedded:
             self._matrix = None
@@ -145,18 +170,30 @@ class Index:
         self.db.execute(
             "DELETE FROM chunk_words WHERE rowid IN (SELECT id FROM chunks WHERE path = ?)", (path,)
         )
-        for table in ("chunks", "symbols", "files"):
+        for table in ("chunks", "symbols", "imports", "uses", "bindings", "files"):
             self.db.execute(f"DELETE FROM {table} WHERE path = ?", (path,))
 
     def _add(self, path: str, sha: str, source: bytes) -> None:
         parsed = chunk_file(path, source)
         self.db.execute("INSERT INTO files VALUES (?, ?, ?)", (path, sha, parsed.language))
         self.db.executemany(
-            "INSERT INTO symbols VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO symbols VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             [
-                (path, s.name, s.qualname, s.kind, s.start, s.end, s.signature)
+                (path, s.name, s.qualname, s.kind, s.start, s.end, s.signature, s.is_local)
                 for s in parsed.symbols
             ],
+        )
+        self.db.executemany(
+            "INSERT INTO imports VALUES (?, ?, ?, ?)",
+            [(path, i.line, i.module, " ".join(i.names)) for i in parsed.imports],
+        )
+        self.db.executemany(
+            "INSERT INTO bindings VALUES (?, ?, ?, ?, ?)",
+            [(path, b.local, b.module, b.original, b.scope) for b in parsed.bindings],
+        )
+        self.db.executemany(
+            "INSERT INTO uses VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [(path, u.line, u.name, u.is_call, u.scope, u.access, u.holder) for u in parsed.uses],
         )
         for c in parsed.chunks:
             row = self.db.execute(
@@ -167,6 +204,32 @@ class Index:
                 "INSERT INTO chunk_words (rowid, name, path, body) VALUES (?, ?, ?, ?)",
                 (row.lastrowid, *(" ".join(words(t)) for t in (c.name, path, c.text))),
             )
+
+    def _link(self) -> None:
+        """Resolve every import again, because a new file can satisfy an old import."""
+        files = {path for (path,) in self.db.execute("SELECT path FROM files")}
+        resolver = Resolver(files, self._go_modules(files))
+        self.db.execute("DELETE FROM links")
+        for path, line, module, names in self.db.execute("SELECT * FROM imports").fetchall():
+            found = resolver.resolve(path, module, tuple(names.split()))
+            targets: list[tuple[str | None, str]] = [*found.items()]
+            self.db.executemany(
+                "INSERT INTO links VALUES (?, ?, ?, ?, ?)",
+                [(path, line, module, *target) for target in targets or [(None, "")]],
+            )
+
+    def _go_modules(self, files: set[str]) -> dict[str, str]:
+        """Module path of each go.mod, by the folder it is in."""
+        modules = {}
+        for path in files:
+            if PurePosixPath(path).name == "go.mod":
+                rows = self.db.execute(
+                    "SELECT text FROM chunks WHERE path = ? ORDER BY start", (path,)
+                )
+                text = "\n".join(row[0] for row in rows)
+                if match := re.search(r"^module\s+(\S+)", text, re.MULTILINE):
+                    modules[str(PurePosixPath(path).parent)] = match[1].strip('"')
+        return modules
 
     def _embed(self, embedder: Embedder, progress: Callable[[int, int], None]) -> int:
         with self.db:
@@ -191,17 +254,18 @@ class Index:
             progress(start + len(batch), len(pending))
         return len(pending)
 
-    def chunk(self, chunk_id: int) -> Chunk:
+    def chunk(self, chunk_id: int) -> Chunk | None:
+        """The chunk, or None if another command has replaced it since it was ranked."""
         row = self.db.execute(
             'SELECT path, start, "end", kind, name, text FROM chunks WHERE id = ?', (chunk_id,)
         ).fetchone()
-        return Chunk(*row)
+        return Chunk(*row) if row else None
 
     def symbols(
         self, where: str = "1", values: tuple[object, ...] = ()
     ) -> list[tuple[str, Symbol]]:
         rows = self.db.execute(
-            'SELECT path, name, qualname, kind, start, "end", signature FROM symbols'
+            'SELECT path, name, qualname, kind, start, "end", signature, is_local FROM symbols'
             f" WHERE {where} ORDER BY path, start",
             values,
         )

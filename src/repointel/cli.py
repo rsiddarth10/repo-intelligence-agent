@@ -13,6 +13,7 @@ from repointel import __version__
 from repointel.chunking import chunk_file
 from repointel.discover import DiscoveryError, source_files
 from repointel.embedding import Embedder, LocalEmbedder, ModelUnavailable
+from repointel.graph import Graph
 from repointel.index import Index, IndexUpdate, default_index_path
 from repointel.search import search as run_search
 
@@ -126,3 +127,48 @@ def search(
         )
         preview = [line for line in chunk.text.split("\n") if line.strip()][:3]
         typer.echo("".join(f"    {line[:120]}\n" for line in preview))
+
+
+@app.command()
+def deps(
+    path: RepoPath,
+    file: Annotated[str, typer.Argument(help="A file, relative to the repository.")],
+) -> None:
+    """Show what a file imports and which files depend on it."""
+    relative = file.replace("\\", "/").removeprefix("./")
+    with _open_index(path, no_vectors=True) as (opened, _, _):
+        graph = Graph(opened.db)
+        if not graph.has_file(relative):
+            raise _fail(f"{relative} is not in the index.")
+        found = graph.dependencies(relative)
+    typer.echo(f"{relative} imports:")
+    for line, target in found.imports:
+        typer.echo(f"  {target} (line {line})")
+    for module in found.external:
+        typer.echo(f"  {module} ({'not found' if module.startswith('.') else 'external'})")
+    typer.echo("Used by:")
+    for distance, dependent in found.dependents:
+        typer.echo(f"  {dependent} ({'direct' if distance == 1 else f'{distance} steps'})")
+
+
+@app.command()
+def refs(
+    path: RepoPath,
+    symbol: Annotated[str, typer.Argument(help="A name such as total or Cart.total.")],
+) -> None:
+    """Show where a symbol is defined and used."""
+    with _open_index(path, no_vectors=True) as (opened, _, _):
+        graph = Graph(opened.db)
+        definitions, references = graph.definitions(symbol), graph.references(symbol)
+    if not definitions:
+        raise _fail(f"No definition of {symbol} in the index.")
+    typer.echo("Defined:")
+    for d in definitions:
+        typer.echo(f"  {d.path}:{d.start}-{d.end} {d.kind} {d.qualname}")
+    typer.echo("Used:")
+    for r in references:
+        note = "" if r.linked else " (name match only)"
+        if r.linked and len(definitions) > 1:
+            note = " of " + " or ".join(f"{d.qualname} at {d.path}:{d.start}" for d in r.targets)
+        where = f" in {r.scope}" if r.scope else ""
+        typer.echo(f"  {r.path}:{r.line} {'call' if r.is_call else 'use'}{where}{note}")
