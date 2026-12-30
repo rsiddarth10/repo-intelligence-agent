@@ -3,8 +3,9 @@
 import json
 import sqlite3
 import sys
+import webbrowser
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
@@ -84,9 +85,14 @@ def chunks(path: RepoPath, ref: RefOption = None) -> None:
         raise _fail(str(error)) from error
 
 
+JsonOption = Annotated[bool, typer.Option("--json", help="Print the result as JSON.")]
 NoVectors = Annotated[
     bool, typer.Option("--no-vectors", help="Keyword search only; skips the embedding model.")
 ]
+
+
+def _print_json(report: dict[str, object]) -> None:
+    typer.echo(json.dumps(report, indent=2, ensure_ascii=False))
 
 
 def _progress(done: int, total: int) -> None:
@@ -138,10 +144,22 @@ def search(
     limit: Annotated[int, typer.Option("--limit", "-n", min=1, max=50)] = 10,
     no_vectors: NoVectors = False,
     ref: RefOption = None,
+    as_json: JsonOption = False,
 ) -> None:
     """Find code by keyword and meaning."""
     with _open_index(path, no_vectors, ref) as (opened, embedder, _):
         hits = run_search(opened, query, embedder, limit)
+    if as_json:
+        found = [
+            {
+                "path": h.chunk.path, "start": h.chunk.start, "end": h.chunk.end,
+                "kind": h.chunk.kind, "name": h.chunk.name, "text": h.chunk.text,
+                "shares_words": h.shares_words,
+            }
+            for h in hits
+        ]  # fmt: skip
+        _print_json({"hits": found})
+        return
     if not hits:
         typer.echo("No matches.")
     for hit in hits:
@@ -159,6 +177,7 @@ def deps(
     path: RepoPath,
     file: Annotated[str, typer.Argument(help="A file, relative to the repository.")],
     ref: RefOption = None,
+    as_json: JsonOption = False,
 ) -> None:
     """Show what a file imports and which files depend on it."""
     relative = file.replace("\\", "/").removeprefix("./")
@@ -167,6 +186,16 @@ def deps(
         if not graph.has_file(relative):
             raise _fail(f"{relative} is not in the index.")
         found = graph.dependencies(relative)
+    if as_json:
+        _print_json(
+            {
+                "file": relative,
+                "imports": [{"path": target, "line": line} for line, target in found.imports],
+                "external": list(found.external),
+                "dependents": [{"path": p, "steps": steps} for steps, p in found.dependents],
+            }
+        )
+        return
     typer.echo(f"{relative} imports:")
     for line, target in found.imports:
         typer.echo(f"  {target} (line {line})")
@@ -182,6 +211,7 @@ def refs(
     path: RepoPath,
     symbol: Annotated[str, typer.Argument(help="A name such as total or Cart.total.")],
     ref: RefOption = None,
+    as_json: JsonOption = False,
 ) -> None:
     """Show where a symbol is defined and used."""
     with _open_index(path, True, ref) as (opened, _, _):
@@ -189,6 +219,18 @@ def refs(
         definitions, references = graph.definitions(symbol), graph.references(symbol)
     if not definitions:
         raise _fail(f"No definition of {symbol} in the index.")
+    if as_json:
+        uses = [
+            {
+                "path": r.path, "line": r.line, "scope": r.scope, "is_call": r.is_call,
+                "targets": [vars(target) for target in r.targets],
+            }
+            for r in references
+        ]  # fmt: skip
+        _print_json(
+            {"symbol": symbol, "definitions": [vars(d) for d in definitions], "references": uses}
+        )
+        return
     typer.echo("Defined:")
     for d in definitions:
         typer.echo(f"  {d.path}:{d.start}-{d.end} {d.kind} {d.qualname}")
@@ -210,7 +252,6 @@ class Effort(StrEnum):
 
 EffortOption = Annotated[Effort, typer.Option(help="How much Claude thinks. Higher costs more.")]
 
-JsonOption = Annotated[bool, typer.Option("--json", help="Print the result as JSON.")]
 BugArgument = Annotated[
     str | None, typer.Argument(help="What goes wrong, or use --issue.", show_default=False)
 ]
@@ -237,10 +278,6 @@ def _step(step: str) -> None:
 def _as_dict(checked: CheckedAnswer) -> dict[str, object]:
     evidence = [vars(e.citation) | {"code": e.code} for e in checked.evidence]
     return {"answer": checked.text, "evidence": evidence, "problems": checked.problems}
-
-
-def _print_json(report: dict[str, object]) -> None:
-    typer.echo(json.dumps(report, indent=2, ensure_ascii=False))
 
 
 def _print_usage(usage: Usage) -> None:
@@ -459,3 +496,25 @@ def _github_errors() -> Iterator[None]:
 def _require_success(done: Run, message: str) -> None:
     if not done.passed:
         raise _fail(f"{message}:\n{done.output}")
+
+
+@app.command()
+def ui(
+    port: Annotated[int, typer.Option(min=0, max=65535, help="0 picks a free one.")] = 8765,
+    no_browser: Annotated[
+        bool, typer.Option("--no-browser", help="Only print the address.")
+    ] = False,
+) -> None:
+    """Use the commands from a web page. Only this computer can open it."""
+    from repointel.ui import Server  # the other commands don't need it
+
+    try:
+        server = Server(port)
+    except OSError as error:
+        raise _fail(f"Port {port} can't be used ({error}). Pick another with --port.") from error
+    with server:
+        typer.echo(f"Open {server.url}\nPress Ctrl+C to stop.")
+        if not no_browser:
+            webbrowser.open(server.url)
+        with suppress(KeyboardInterrupt):
+            server.serve_forever()

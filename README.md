@@ -50,8 +50,13 @@ For private repositories, sign in with `gh auth login` or set `GITHUB_TOKEN`.
 | `repointel ask <repo> "<question>"` | Answer a question with evidence | yes |
 | `repointel investigate <repo> "<bug>"` | Find the root cause of a bug, or of `--issue 12` | yes |
 | `repointel fix <repo> "<bug>"` | Propose a fix with tests, as a patch | yes |
+| `repointel ui` | Use all of these from a web page | |
 
 Useful options: `--no-vectors` skips the embedding model (a download of about 70 MB on first use), `--ref` selects a branch, tag or commit of a GitHub repository, and `--json` gives machine-readable output. `--help` lists the rest.
+
+### In the browser
+
+`repointel ui` opens a page on this computer with a form for each command, live progress and readable results. Only this computer can reach it, and only through the address it prints, which contains a secret for that session. The page can't open pull requests; use `fix --pr` for that. Stop it with Ctrl+C.
 
 ### Proving a fix
 
@@ -79,6 +84,7 @@ pip install -e ".[dev]"
 pytest -m "not live" -n 4     # no network or API key needed
 pytest -m live                # downloads a model and a public repository
 ruff check . && ruff format --check . && mypy
+npm --prefix web ci && npm --prefix web test && npm --prefix web run build   # the page
 ```
 
 The project is built feature by feature with the pipeline in [factory](factory/README.md). Each feature's spec and review is in [features](features).

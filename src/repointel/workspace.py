@@ -10,7 +10,7 @@ import tempfile
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Self
+from typing import Any, Self
 
 from repointel.discover import is_linked, repository_files
 from repointel.github import GitHubError, run_git
@@ -157,7 +157,7 @@ class Workspace:
                 timed_out = True
             finally:
                 if process.poll() is None:
-                    _kill_tree(process)
+                    kill_tree(process)
             size = log.seek(0, os.SEEK_END)
             log.seek(max(0, size - OUTPUT_TAIL))
             output = log.read().decode("utf-8", "replace").replace("\r\n", "\n").strip()
@@ -166,7 +166,7 @@ class Workspace:
         return Run(process.returncode == 0 and not timed_out, output)
 
 
-def _kill_tree(process: "subprocess.Popen[bytes]") -> None:
+def kill_tree(process: "subprocess.Popen[Any]") -> None:
     """Stop a command and everything it started."""
     if sys.platform == "win32":  # spelled this way so that mypy checks each branch
         taskkill = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "taskkill.exe"
