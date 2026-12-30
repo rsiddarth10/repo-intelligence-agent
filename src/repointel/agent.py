@@ -5,7 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from repointel.tools import TOOLS, CodeTools, ToolError
+from repointel.tools import CodeTools, ToolError
 
 if TYPE_CHECKING:
     # The SDK takes seconds to import, so commands that don't use Claude never load it.
@@ -100,7 +100,7 @@ class Agent:
             model=MODEL,
             max_tokens=MAX_TOKENS,
             system=self.system,
-            tools=TOOLS,  # type: ignore[arg-type]
+            tools=self.tools.definitions,  # type: ignore[arg-type]
             tool_choice={"type": "auto"} if allow_tools else {"type": "none"},
             messages=self.messages,
             output_config={"effort": self.effort},  # type: ignore[arg-type]
@@ -114,7 +114,7 @@ class Agent:
         return response
 
     def _result(self, call: Any) -> dict[str, Any]:
-        self.on_step(f"{call.name} {json.dumps(call.input, ensure_ascii=False)}")
+        self.on_step(f"{call.name} {json.dumps(call.input, ensure_ascii=False)}"[:200])
         result = {"type": "tool_result", "tool_use_id": call.id}
         try:
             return {**result, "content": self.tools.run(call.name, call.input)}

@@ -121,10 +121,15 @@ def read_source(root: Path, relative: str) -> bytes | None:
     return None if PRIVATE_KEY.search(data) else data
 
 
+def repository_files(root: Path) -> list[str]:
+    """Paths of the files that belong to the repository, whether or not they are indexed."""
+    names = _git_files(root)
+    return names if names is not None else list(_walk_files(root))
+
+
 def source_files(root: Path) -> Iterator[tuple[str, bytes]]:
     """Yield (relative path, content) for every file worth indexing."""
-    names = _git_files(root)
-    for relative in names if names is not None else _walk_files(root):
+    for relative in repository_files(root):
         data = read_source(root, relative)
         if data is not None:
             yield relative, data
