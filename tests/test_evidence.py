@@ -5,7 +5,7 @@ import pytest
 from typer.testing import CliRunner
 
 from conftest import call, text
-from repointel import cli
+from repointel import cli, tools
 from repointel.agent import Agent
 from repointel.evidence import answer, check
 from repointel.index import Index
@@ -74,6 +74,15 @@ def test_F005_AC1_only_lines_that_exist_and_were_shown_count(code, citation, pro
         ("tax.py:1-2, 3 and 4-5 agree", ["tax.py:1-2", "tax.py:3", "tax.py:4-5"]),
         ("tax.py:1, 2, 3, and 4", ["tax.py:1", "tax.py:2", "tax.py:3", "tax.py:4"]),
         ("tax.py:1 & 4", ["tax.py:1", "tax.py:4"]),
+        ("`tax.py:1` or `:4`", ["tax.py:1", "tax.py:4"]),
+        ("_tax.py:4-5_", ["tax.py:4-5"]),
+        ("tax.py:4, 5% more", ["tax.py:4"]),
+        ("tax.py:4 and 2024-01-02", ["tax.py:4"]),
+        ("tax.py:4 and 5 others", ["tax.py:4"]),
+        ("tax.py:1, 2 and 4 use it", ["tax.py:1", "tax.py:2", "tax.py:4"]),
+        ("tax.py lines 4-5", ["tax.py:4-5"]),
+        ("`tax.py` (line 4)", ["tax.py:4"]),
+        ("tax.py:1 and lines 4-5", ["tax.py:1", "tax.py:4-5"]),
         ("`tax.py:1`, `4-5`", ["tax.py:1", "tax.py:4-5"]),
         ("`tax.py:1` and `:4`", ["tax.py:1", "tax.py:4"]),
         ("`tax.py:1` and `4` more", ["tax.py:1"]),
@@ -138,6 +147,32 @@ def test_F005_AC1_wrong_citations_are_never_overlooked(code, written, problems):
     assert all(f.startswith(p) for f, p in zip(found, problems, strict=True))
 
 
+@pytest.mark.parametrize("before", ["", "- ", "**", "(", "| ", "`"])
+@pytest.mark.parametrize("numbers", ["1, 99", "1 and 99", "1, 4 and 99", "1, 4, or 99", "1-2, 99"])
+@pytest.mark.parametrize(
+    "after",
+    ["", ".", ":", ": the rate", "**", ")", "`", "`:", "?", "!", " |", " (x)", " - x", "\nx"],
+)
+def test_F005_AC1_no_place_in_a_list_is_overlooked(code, before, numbers, after):
+    code.run("read_file", {"path": "tax.py", "start": 1, "end": 5})
+    [problem] = check(f"{before}tax.py:{numbers}{after}", code).problems
+    assert problem.startswith("tax.py:99: the file has")
+
+
+def test_F005_AC1_only_lines_in_the_result_count_as_shown(write, monkeypatch):
+    monkeypatch.setattr(tools, "MAX_ROWS", 2)
+    monkeypatch.setattr(tools, "MAX_CHUNK_LINES", 3)
+    body = "def f():\n" + "".join(f"    word{i} = 1\n" for i in range(8))
+    with Index(write({"a.py": body})) as index:
+        index.update()
+        code = CodeTools(index)
+        code.run("find_text", {"text": "word"})
+        assert set(code.shown["a.py"]) == {2, 3}
+        code = CodeTools(index)
+        code.run("search_code", {"query": "word7"})
+        assert set(code.shown["a.py"]) == {1, 2, 3}
+
+
 def test_F005_AC1_a_range_that_was_shown_in_part_does_not_count(code):
     code.run("read_file", {"path": "tax.py", "start": 1, "end": 4})
     assert "not all looked at" in check("tax.py:4-5", code).problems[0]
@@ -172,6 +207,13 @@ def test_F005_AC2_right_and_wrong_citations_together_are_sent_back(code, claude)
 def test_F005_AC2_first_answer_survives_a_failed_correction(code, claude):
     claude.then(text("`gone.py:3`")).then(text(""), stop="refusal")
     checked = answer(Agent(claude.client, code), "Rate?")
+    assert (checked.text, len(checked.problems)) == ("`gone.py:3`", 1)
+
+
+@pytest.mark.xdist_group("sdk")
+def test_F005_AC2_first_answer_survives_an_api_error(code, sdk_claude):
+    sdk_claude.then(text("`gone.py:3`")).then_fail(500)
+    checked = answer(Agent(sdk_claude.client, code), "Rate?")
     assert (checked.text, len(checked.problems)) == ("`gone.py:3`", 1)
 
 

@@ -4,22 +4,24 @@ import re
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
-from repointel.agent import Agent, AgentError
+from repointel.agent import Agent, explain_api_error
 from repointel.parsing import LANGUAGE_BY_SUFFIX
 from repointel.tools import CodeTools, ToolError, visible
 
-_NUMBER = r"L?\d++(?!\w)"
-_END = r"(?=[`*),.;:\]]|\s*$)"  # the end of a phrase
+_NUMBER = r"L?\d++(?![^\W_])"
 _DASH = r"[-\u2013\u2014]"
-_RANGE = rf"L?\d++(?:{_DASH}{_NUMBER}| to {_NUMBER}| {_DASH} {_NUMBER}{_END})"
-_AND = r"(?:,? and |,? & |[,;&] ?)"
-# In running text a further number counts only as a range or at the end of a list, so that
-# `a.py:4, 5 times` cites one line.
+# In `a.py:4, 5 times` and `a.py:4 - 5 times` the 5 is an amount and not a line.
+_NO_AMOUNT = r"(?!%|[ \t]+[^\W\d_])"
+_RANGE = rf"L?\d++(?:{_DASH}{_NUMBER}| to {_NUMBER}| {_DASH} {_NUMBER}{_NO_AMOUNT})"
+_ALONE = r"(?![^\W_]|/\w|\.\w|-\d)"
+_AND = r"(?:,? (?:and|or) |,? ?[&/] ?|[,;] ?)(?:lines? )?"
 _FURTHER = (
-    rf"{_AND}(?:{_RANGE}|{_NUMBER}(?={_AND}L?\d|[`),.;\]]|\s*$))(?![\w/]|\.\w)"
+    rf"{_AND}(?:{_RANGE}|{_NUMBER}(?:(?={_AND}L?\d)|{_NO_AMOUNT})){_ALONE}"
     rf"|`(?:{_AND}| )`(?::(?:{_RANGE}|{_NUMBER})|{_RANGE})(?=`)"  # `a.py:4`, `:8-9`
 )
-_PLACES = re.compile(rf"[`*]*(?::|#(?=L))((?:{_RANGE}|{_NUMBER})(?:{_FURTHER})*)", re.MULTILINE)
+_PLACES = re.compile(
+    rf"[`*]*(?::|#(?=L)|,? \(?lines? )((?:{_RANGE}|{_NUMBER})(?:(?:{_FURTHER})+(?:{_AND}{_NUMBER}{_ALONE})?)?)"
+)
 _NUMBERS = re.compile(rf"(\d+)(?:(?: ?{_DASH} ?| to )L?(\d+))?")
 _FILE_TYPES = {
     *LANGUAGE_BY_SUFFIX, ".md", ".txt", ".json", ".toml", ".yaml", ".yml", ".xml", ".ini", ".cfg",
@@ -97,6 +99,8 @@ def _path_before(text: str, files: set[str], types: set[str]) -> str:
             opened.pop()
     if opened:
         last = last[opened[-1] + 1 :]
+    if last.strip("_") in files:  # `_a.py:4_` in italics
+        return last.strip("_")
     name = PurePosixPath(last)
     if "://" in last or last.lower() in _PRODUCTS:
         return ""
@@ -137,6 +141,9 @@ def answer(agent: Agent, prompt: str) -> CheckedAnswer:
     listed = "\n".join(f"- {problem}" for problem in checked.problems)
     try:
         return check(agent.ask(RETRY.format(problems=listed)), agent.tools)
-    except AgentError as error:
-        agent.on_step(f"no corrected answer: {error}")
+    except Exception as error:
+        reason = explain_api_error(error)
+        if reason is None:
+            raise
+        agent.on_step(f"no corrected answer: {reason}")
         return checked  # with its problems marked
