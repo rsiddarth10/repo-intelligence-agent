@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterator
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from pathlib import Path
@@ -23,6 +24,7 @@ HOST = "127.0.0.1"
 TOKEN_HEADER = "X-Repointel-Token"
 MAX_REQUEST = 100_000
 HEARTBEAT = 1.0  # seconds; also how soon a closed page is noticed
+CLOSE_LIMIT = 60.0  # seconds, in case a folder can't be removed
 STOPPED = "The server was stopped."
 
 # The text each command takes, and its options. A page can use nothing else, so it can't open
@@ -103,43 +105,63 @@ class Runs:
 
     def __init__(self) -> None:
         self._running: dict[Group, str] = {}  # with the temporary folder of each
-        self._lock = threading.Lock()
+        self._changed = threading.Condition()
+        self._busy = 0  # threads that are starting or ending a command
         self._closed = False
 
-    def start(self, arguments: list[str]) -> Group:
-        # Whatever a stopped command leaves behind is removed with this folder.
-        temporary = tempfile.mkdtemp(prefix="repointel-ui-")
+    @contextmanager
+    def _at_work(self) -> Iterator[None]:
+        """Keep close() from returning, because the program ends then and its threads with it."""
+        with self._changed:
+            self._busy += 1
         try:
-            listed = Path(temporary, "arguments.json")
-            listed.write_text(json.dumps(arguments), encoding="utf-8")
-            with self._lock:
-                if self._closed:
-                    raise BadRequest(STOPPED)
-                group = Group(
-                    [*self.program, "--arguments", str(listed)],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    text=True, encoding="utf-8", errors="replace",
-                    env={**os.environ, "TEMP": temporary, "TMP": temporary, "TMPDIR": temporary},
-                )  # fmt: skip
-                self._running[group] = temporary
-        except BaseException:
-            _remove(temporary)
-            raise
-        return group
+            yield
+        finally:
+            with self._changed:
+                self._busy -= 1
+                self._changed.notify_all()
+
+    def start(self, arguments: list[str]) -> Group:
+        with self._at_work():
+            if self._closed:
+                raise BadRequest(STOPPED)
+            # Whatever a stopped command leaves behind is removed with this folder.
+            temporary = tempfile.mkdtemp(prefix="repointel-ui-")
+            try:
+                listed = Path(temporary, "arguments.json")
+                listed.write_text(json.dumps(arguments), encoding="utf-8")
+                with self._changed:
+                    if self._closed:
+                        raise BadRequest(STOPPED)
+                    group = Group(
+                        [*self.program, "--arguments", str(listed)],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        text=True, encoding="utf-8", errors="replace",
+                        env={**os.environ, "TEMP": temporary, "TMP": temporary, "TMPDIR": temporary},
+                    )  # fmt: skip
+                    self._running[group] = temporary
+            except BaseException:
+                _remove(temporary)
+                raise
+            return group
 
     def end(self, group: Group) -> None:
-        with self._lock:
-            temporary = self._running.pop(group, None)
-        if temporary is not None:  # otherwise another thread is ending it
-            group.stop()
-            _remove(temporary)
+        with self._at_work():
+            with self._changed:
+                temporary = self._running.pop(group, None)
+            if temporary is not None:  # otherwise another thread is ending it
+                group.stop()
+                _remove(temporary)
 
     def close(self) -> None:
-        with self._lock:
+        """Stop everything, and wait until it is cleaned up."""
+        with self._changed:
             self._closed = True
             running = list(self._running)
         for group in running:
             self.end(group)
+        with self._changed:
+            self._changed.wait_for(lambda: self._busy == 0, CLOSE_LIMIT)
 
 
 def _remove(folder: str) -> None:

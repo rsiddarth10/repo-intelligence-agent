@@ -1,6 +1,7 @@
 """Command line interface."""
 
 import json
+import signal
 import sqlite3
 import sys
 import webbrowser
@@ -516,5 +517,8 @@ def ui(
         typer.echo(f"Open {server.url}\nPress Ctrl+C to stop.")
         if not no_browser:
             webbrowser.open(server.url)
+        for name in ("SIGTERM", "SIGHUP"):  # also clean up when the terminal is closed
+            if hasattr(signal, name):
+                signal.signal(getattr(signal, name), signal.default_int_handler)
         with suppress(KeyboardInterrupt):
             server.serve_forever()

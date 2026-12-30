@@ -239,6 +239,25 @@ with Workspace(Path({str(write({"a.py": "x = 1"}))!r})) as workspace:
     wait_until_gone(int(pid.read_text()), folder)
 
 
+def test_F008_AC3_closing_waits_for_a_command_that_is_being_stopped(server, tmp_path, monkeypatch):
+    removing, removed = threading.Event(), []
+
+    def slow(folder, remove=ui.remove_folder):
+        removing.set()
+        time.sleep(1)
+        remove(folder)
+        removed.append(folder)
+
+    monkeypatch.setattr(ui, "remove_folder", slow)
+    script(server, tmp_path, SLOW)
+    response = send(server, body=ASK)
+    next_step(response)
+    response.close()
+    assert removing.wait(20)
+    server.runs.close()
+    assert removed
+
+
 def test_F008_AC8_long_text_reaches_the_command(server, write):
     symbol = "x" * 99_000
     request_ = {"command": "refs", "repo": str(write({"a.py": "y = 1"})), "symbol": symbol}

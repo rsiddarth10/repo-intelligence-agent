@@ -140,8 +140,14 @@ def test_F008_AC3_a_stopped_download_leaves_nothing_in_the_way(upstream):
     folder = fetch(REPO)
     for name in ("index.lock", "shallow.lock", "HEAD.lock"):
         (folder / ".git" / name).touch()
+    parts = [folder / ".git/objects/pack/tmp_pack_x", folder / ".git/objects/ab/tmp_obj_x"]
+    for part in parts:
+        part.parent.mkdir(exist_ok=True)
+        part.touch()
+        part.chmod(0o444)
     (folder / "cart.py").unlink()
     assert (fetch(REPO) / "cart.py").exists()
+    assert not any(part.exists() for part in parts)
 
 
 def test_F008_AC3_downloads_of_the_same_repository_take_turns(upstream):

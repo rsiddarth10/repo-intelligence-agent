@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -136,8 +136,11 @@ def _only_user(git_folder: Path) -> Iterator[None]:
         while not _try_lock(lock.fileno()):
             time.sleep(0.2)
         # Whoever made these is gone. The system released the lock above when it ended.
-        for left in git_folder.glob("*.lock"):
-            left.unlink()
+        for pattern in ("*.lock", "objects/pack/tmp_*", "objects/*/tmp_obj_*"):
+            for left in git_folder.glob(pattern):
+                with suppress(OSError):  # git explains it better if one is in the way
+                    left.chmod(0o600)  # Windows doesn't delete read-only files
+                    left.unlink()
         yield
 
 
