@@ -1,3 +1,4 @@
+import inspect
 import json
 import os
 import subprocess
@@ -50,6 +51,7 @@ def fix(repo, claude, monkeypatch):
             claude.then(*blocks)
         return run(cli.app, ["fix", str(repo), "Total is wrong", "--no-vectors", *arguments])
 
+    _fix.repo = repo
     return _fix
 
 
@@ -71,6 +73,15 @@ def test_F007_AC1_still_missing_part_fails(fix, edit, message):
     result = fix((edit,), (text("Done."),), (text("No."),))
     assert result.exit_code == 1
     assert message in result.stderr
+
+
+def test_F007_AC1_edits_without_effect_are_not_a_change(fix, claude):
+    same = call("edit_file", path="cart.py", old_text="items[1:]", new_text="items[1:]")
+    undo = call("edit_file", path="cart.py", old_text="sum(items)", new_text="sum(items[1:])")
+    result = fix((same, ADD_TEST), (text("Done."),), (EDIT,), (undo,), (text("Done."),))
+    assert "no change to the source code yet" in claude.requests[4]["messages"][-1]["content"]
+    assert result.exit_code == 1
+    assert "no change to the source code" in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -139,6 +150,7 @@ def tools(repo):
 @pytest.mark.parametrize(
     "path",
     [
+        "aux.py", "tests/CON.py", "NUL.txt", "com1", "tests/x.", "x./a.py", "a" * 201,
         ".env", "config/.env", ".git/hooks/pre-commit", ".github/ci.yml", ".github/new.yml",
         "../out.py", "/tmp/x.py", "C:/x.py", "a b.py", "a;rm.py", "$(x).py", "-x.py", "a/../b.py",
         "node_modules/x.js", "id_rsa", "",
@@ -157,6 +169,48 @@ def test_F007_AC3_hidden_and_existing_files_are_not_overwritten(tools):
             tools.run("create_file", {"path": path, "content": "x"})
 
 
+def test_F007_AC2_patch_for_a_subfolder_of_a_repository(fix, repo, tmp_path):
+    top = repo.parent
+    subprocess.run(["git", "init", "-q", str(top)], check=True)
+    patch = tmp_path / "p"
+    for folder in (top, repo):
+        (repo / "cart.py").write_text(BUGGY)
+        (repo / "test_cart.py").unlink(missing_ok=True)
+        fix((EDIT, ADD_TEST), (text("Done."),), arguments=["-o", str(patch)])
+        subprocess.run(["git", "apply", str(patch)], cwd=folder, check=True)
+        assert (repo / "cart.py").read_text() == FIXED
+        assert (repo / "test_cart.py").read_text() == NEW_TEST
+
+
+@pytest.mark.parametrize("attribute", ["-diff", "binary", "working-tree-encoding=UTF-16"])
+def test_F007_AC2_attributes_dont_make_the_patch_unusable(fix, repo, tmp_path, attribute):
+    (repo / ".gitattributes").write_text(f"*.py {attribute}\n")
+    patch = tmp_path / "fix.patch"
+    result = fix((EDIT, ADD_TEST), (text("Done."),), arguments=["-o", str(patch)])
+    assert result.exit_code == 0, result.output
+    subprocess.run(["git", "apply", str(patch)], cwd=repo, check=True)
+    assert (repo / "cart.py").read_text() == FIXED
+    assert (repo / "test_cart.py").read_text() == NEW_TEST
+
+
+def test_F007_AC2_windows_line_breaks_from_claude_are_not_doubled(write):
+    root = write({"unix.py": "a = 1\nb = 2\n"})
+    (root / "windows.py").write_bytes(b"a = 1\r\nb = 2\r\n")
+    with Index(root) as index:
+        index.update()
+        tools = ChangeTools(index)
+        tools.editing = True
+        for path in ("unix.py", "windows.py"):
+            edit = {"old_text": "1\r\nb", "new_text": "1\r\nc = 3\r\nb"}
+            tools.run("edit_file", {"path": path, **edit})
+        tools.run("create_file", {"path": "new.py", "content": "x\r\n"})
+        assert tools.changes() == {
+            "new.py": b"x\n",
+            "unix.py": b"a = 1\nc = 3\nb = 2\n",
+            "windows.py": b"a = 1\r\nc = 3\r\nb = 2\r\n",
+        }
+
+
 def test_F007_AC2_each_proposal_starts_from_the_original(repo):
     with Workspace(repo) as workspace:
         workspace.apply({"cart.py": b"x\n", "new/a.py": b"y\n"})
@@ -170,7 +224,7 @@ def test_F007_AC2_each_proposal_starts_from_the_original(repo):
 def test_F007_AC2_git_settings_of_the_user_dont_change_the_patch(repo, tmp_path, monkeypatch):
     config = tmp_path / "config"
     config.write_text(
-        "[diff]\n\tnoprefix = true\n\tmnemonicPrefix = true\n[color]\n\tui = always\n"
+        "[diff]\n\texternal = false\n\tnoprefix = true\n\tmnemonicPrefix = true\n[color]\n\tui = always\n"
     )
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
     with Workspace(repo) as workspace:
@@ -209,6 +263,38 @@ def test_F007_AC3_files_that_cant_be_edited_safely_are_refused(write):
         with pytest.raises(ToolError, match="too large"):
             tools.run("create_file", {"path": "big.py", "content": "x" * 200_001})
         assert tools.changes() == {}
+
+
+def test_F007_AC3_names_that_differ_only_in_case_are_refused(tools):
+    tools.run("create_file", {"path": "tests/test_a.py", "content": "x"})
+    for path in ("Cart.py", "tests/Test_a.py", "Tests/test_b.py"):
+        with pytest.raises(ToolError, match=r"only in case|already exists"):
+            tools.run("create_file", {"path": path, "content": "x"})
+    tools.run("create_file", {"path": "tests/test_b.py", "content": "x"})
+    assert list(tools.changes()) == ["tests/test_a.py", "tests/test_b.py"]
+
+
+@pytest.mark.parametrize("content", ["a\0b", "a\ud800b"])
+def test_F007_AC3_content_that_is_not_text_is_refused(tools, content):
+    with pytest.raises(ToolError, match="don't belong in a text file"):
+        tools.run("create_file", {"path": "new.py", "content": content})
+    assert tools.changes() == {}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions exist only on Windows")
+def test_F007_AC3_junctions_are_not_followed(tools, repo, tmp_path):
+    import _winapi
+
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside" / "a.py").write_text("private\n")
+    (repo / "real").mkdir()
+    _winapi.CreateJunction(str(tmp_path / "outside"), str(repo / "out"))
+    _winapi.CreateJunction(str(repo / "real"), str(repo / "inside"))
+    for path in ("out/new.py", "inside/new.py"):
+        with pytest.raises(ToolError, match="can't be changed"):
+            tools.run("create_file", {"path": path, "content": "x"})
+    with Workspace(repo) as workspace:
+        assert not (workspace.folder / "out").exists()
 
 
 def test_F007_AC3_ignored_and_impossible_files_are_not_created(tools):
@@ -287,6 +373,17 @@ def test_F007_AC4_setup_command_runs_first_and_must_succeed(fix, claude):
     assert len(claude.requests) == asked
 
 
+def test_F007_AC4_default_time_limit_is_ten_minutes():
+    assert inspect.signature(Workspace.run).parameters["time_limit"].default == 600
+
+
+def test_F007_AC4_empty_test_command_is_refused(fix, claude):
+    result = fix(arguments=["--test-command", " "])
+    assert result.exit_code == 1
+    assert "--test-command is empty" in result.stderr
+    assert claude.requests == []
+
+
 def test_F007_AC4_git_hook_variables_dont_reach_the_command(repo, monkeypatch):
     monkeypatch.setenv("GIT_DIR", str(repo / "elsewhere"))
     monkeypatch.setenv("GIT_INDEX_FILE", str(repo / "index"))
@@ -316,6 +413,98 @@ def test_F007_AC5_verified_when_tests_fail_before_and_pass_after(fix):
     result = fix((EDIT, ADD_TEST), (text("Done."),), arguments=["--test-command", RUN_TESTS])
     assert result.exit_code == 0, result.output
     assert "fails without the fix and passes with it" in result.stdout
+
+
+GOLDEN_TEST = """\
+import pathlib
+from cart import total
+
+golden = pathlib.Path("total.golden")
+known = golden.exists()
+if not known:
+    golden.write_text(str(total([1, 2])))
+assert known
+assert golden.read_text() == str(total([1, 2]))
+"""
+
+
+def test_F007_AC5_files_left_by_the_first_run_prove_nothing(fix):
+    useless = call("edit_file", path="cart.py", old_text="items[1:]", new_text="list(items[1:])")
+    golden = call("create_file", path="test_cart.py", content=GOLDEN_TEST)
+    result = fix(
+        (useless, golden), (text("1"),), (text("2"),), (text("3"),),
+        arguments=["--test-command", RUN_TESTS],
+    )  # fmt: skip
+    assert result.exit_code == 1
+    assert "NOT VERIFIED" in result.stdout
+
+
+def test_F007_AC5_every_run_starts_from_the_same_files(repo, tmp_path):
+    (repo / "keep").mkdir()
+    (repo / "keep" / "a.txt").write_text("a")
+    script = tmp_path / "mess.py"
+    script.write_text(
+        "import os, pathlib, shutil, subprocess\n"
+        "pathlib.Path('cart.py').write_text('changed')\n"
+        "pathlib.Path('left').mkdir()\n"
+        "pathlib.Path('left/x').write_text('x')\n"
+        "os.chmod('left/x', 0o400)\n"
+        "shutil.rmtree('keep')\n"
+        "pathlib.Path('keep').write_text('now a file')\n"
+        "subprocess.run(['git', 'add', '--all'], check=True)\n"
+    )
+    with Workspace(repo) as workspace:
+        assert workspace.set_up(f"\"{sys.executable}\" -c \"open('ready', 'w').close()\"").passed
+        before = snapshot(workspace.folder)
+        done = workspace.run(f'"{sys.executable}" "{script}"')
+        assert done.passed, done.output
+        assert snapshot(workspace.folder) != before
+        workspace.apply({})
+        assert snapshot(workspace.folder) == before
+        assert (workspace.folder / "ready").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions exist only on Windows")
+def test_F007_AC5_junctions_made_by_the_setup_survive(repo, tmp_path):
+    make = "import _winapi, os; os.mkdir('store'); _winapi.CreateJunction(os.path.abspath('store'), 'link')"
+    with Workspace(repo) as workspace:
+        assert workspace.set_up(f'"{sys.executable}" -c "{make}"').passed
+        (workspace.folder / "link").rmdir()
+        (workspace.folder / "store" / "x").write_text("x")
+        workspace.apply({})
+        assert os.path.samefile(workspace.folder / "link", workspace.folder / "store")
+        assert list((workspace.folder / "store").iterdir()) == []
+
+
+def test_F007_AC5_proposal_survives_an_error_during_the_correction(fix, claude, tmp_path):
+    wrong = call("edit_file", path="cart.py", old_text="items[1:]", new_text="items[2:]")
+    more = call("edit_file", path="cart.py", old_text="items[2:]", new_text="items[3:]")
+    patch = tmp_path / "p"
+    for blocks in [*EXPLAIN, (wrong, ADD_TEST), (text("First try."),), (more,)]:
+        claude.then(*blocks)
+    claude.then(text("cut"), stop="max_tokens")
+    # The fixture scripts its own explanation first, so run the command directly.
+    arguments = ["--no-vectors", "--test-command", RUN_TESTS, "-o", str(patch)]
+    result = run(cli.app, ["fix", str(fix.repo), "Total is wrong", *arguments])
+    assert result.exit_code == 1
+    for part in ("Skips the first item", "First try.", "NOT VERIFIED", "AssertionError"):
+        assert part in result.stdout
+    assert "Error:" in result.stderr
+    assert "items[2:]" in patch.read_text()
+    assert "items[3:]" not in patch.read_text()
+
+
+def test_F007_AC5_cause_survives_an_error_while_writing_the_fix(fix, claude, tmp_path):
+    for blocks in EXPLAIN:
+        claude.then(*blocks)
+    claude.then(text("cut"), stop="max_tokens")
+    patch = tmp_path / "p"
+    result = run(cli.app, ["fix", str(fix.repo), "Wrong", "--no-vectors", "-o", str(patch)])
+    assert result.exit_code == 1
+    assert "Skips the first item" in result.stdout
+    assert "Proposed fix" not in result.stdout
+    assert "Error:" in result.stderr
+    assert not patch.exists()
 
 
 def test_F007_AC5_claude_sees_the_failure_and_corrects_it(fix, claude):
@@ -592,9 +781,10 @@ def test_F007_AC8_json_includes_patch_and_verification(fix):
     assert report["pull_request"] is None
 
 
-def test_F007_AC8_fix_is_still_printed_when_publishing_fails(published, claude, monkeypatch):
+@pytest.mark.parametrize("error", [GitHubError("GitHub is down"), OSError("GitHub is down")])
+def test_F007_AC8_fix_is_still_printed_when_publishing_fails(published, claude, monkeypatch, error):
     def unavailable(*_):
-        raise GitHubError("GitHub is down")
+        raise error
 
     monkeypatch.setattr(cli, "connect", lambda: claude.client)
     monkeypatch.setattr(cli, "find_token", lambda: "token")

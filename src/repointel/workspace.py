@@ -3,19 +3,26 @@
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Self
 
-from repointel.discover import repository_files
-from repointel.github import run_git
+from repointel.discover import is_linked, repository_files
+from repointel.github import GitHubError, run_git
 from repointel.programs import git_environment
+
+if sys.platform == "win32":
+    import _winapi
 
 TIME_LIMIT = 600
 OUTPUT_TAIL = 6_000
+# `diff` treats every file as text, because a patch can't hold the changes of a binary one.
+ATTRIBUTES = "* diff -text -filter -ident !working-tree-encoding\n"
 _CREDENTIALS = ("ANTHROPIC_", "GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE", "GITHUB_ENTERPRISE")
 
 
@@ -30,23 +37,33 @@ class Workspace:
 
     def __init__(self, root: Path) -> None:
         self.root = root
-        self.folder = Path(tempfile.mkdtemp(prefix="repointel-"))
-        self._applied: dict[str, bytes | None] = {}  # path -> original content
+        self._parent = Path(tempfile.mkdtemp(prefix="repointel-"))
+        self.folder = self._parent / "repository"
+        # What `folder` goes back to before each proposal. Tests can leave files behind, and a
+        # second run that finds those could pass because of them.
+        self._original = self._parent / "original"
+        self._changed: list[str] = []
         try:
-            for relative in repository_files(root):
-                source, target = root / relative, self.folder / relative
-                if source.is_file() and not source.is_symlink():
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(source, target)
+            self._copy_files()
             run_git(self.folder, "init", "--quiet")
-            # Compare exact bytes, whatever the repository's attributes say about line endings.
+            # Compare exact bytes, whatever the repository's attributes say about its files.
             info = self.folder / ".git" / "info"
             info.mkdir(exist_ok=True)
-            (info / "attributes").write_text("* -text -filter -ident\n")
+            (info / "attributes").write_text(ATTRIBUTES)
             run_git(self.folder, "add", "--all", "--force")
+            _mirror(self.folder, self._original)
         except BaseException:
             self.close()
             raise
+
+    def _copy_files(self) -> None:
+        self.folder.mkdir()
+        real = self.root.resolve()
+        for relative in repository_files(self.root):
+            source, target = real / relative, self.folder / relative
+            if source.is_file() and not is_linked(real, relative):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
 
     def __enter__(self) -> Self:
         return self
@@ -55,53 +72,58 @@ class Workspace:
         self.close()
 
     def close(self) -> None:
-        def make_writable(function: object, path: str, _: object) -> None:
-            # Git marks its objects read-only, which stops Windows from deleting them.
-            try:
-                os.chmod(path, 0o700)
-                os.unlink(path)
-            except OSError:
-                pass  # a leftover in the temporary folder is harmless
+        def ignore(function: object, path: str, _: object) -> None:
+            with suppress(OSError):  # a leftover in the temporary folder is harmless
+                _unlink(path)
 
-        shutil.rmtree(self.folder, onerror=make_writable)
+        shutil.rmtree(self._parent, onerror=ignore)
+
+    def set_up(self, command: str) -> Run:
+        """Run a command whose results every later run starts from."""
+        done = self.run(command)
+        _mirror(self.folder, self._original)
+        return done
 
     def apply(self, changes: dict[str, bytes]) -> None:
         """Make the copy equal to the original plus exactly these changes."""
-        for path, original in self._applied.items():
-            target = self.folder / path
-            if original is None:
-                target.unlink(missing_ok=True)
-            else:
-                target.write_bytes(original)
-        self._applied = {}
+        _mirror(self._original, self.folder)
+        self._changed = list(changes)
         for path, content in changes.items():
             target = self.folder / path
-            self._applied[path] = target.read_bytes() if target.exists() else None
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
 
     def patch(self) -> str:
         """The applied changes as a patch for `git apply`."""
-        if not self._applied:
+        if not self._changed:
             return ""
-        run_git(self.folder, "add", "--force", "--intent-to-add", "--", *self._applied)
+        prefix = self._path_in_repository()
+        run_git(self.folder, "add", "--force", "--intent-to-add", "--", *self._changed)
+        return run_git(
+            self.folder, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+            f"--src-prefix=a/{prefix}", f"--dst-prefix=b/{prefix}", "--", *self._changed,
+            strip=False,
+        )  # fmt: skip
+
+    def _path_in_repository(self) -> str:
+        """`git apply` wants paths from the top of the repository, which can be above `root`."""
         try:
-            return run_git(
-                self.folder, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
-                "--src-prefix=a/", "--dst-prefix=b/", "--", *self._applied, strip=False,
-            )  # fmt: skip
-        finally:
-            new = [path for path, original in self._applied.items() if original is None]
-            if new:
-                run_git(self.folder, "rm", "--quiet", "--cached", "--force", "--", *new)
+            return run_git(self.root, "rev-parse", "--show-prefix", strip=False).rstrip("\n")
+        except GitHubError:  # not a git repository
+            return ""
 
     def run(self, command: str, time_limit: float = TIME_LIMIT) -> Run:
         """Run a command the user asked for. It has the user's rights, but not the credentials."""
-        environment = {
-            key: value
-            for key, value in git_environment().items()  # so that git in a test stays in the copy
-            if not key.upper().startswith(_CREDENTIALS)
-        } | {"CI": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+        # LC_ALL is meant for reading git's messages.
+        environment = (
+            {key: os.environ[key] for key in ("LC_ALL",) if key in os.environ}
+            | {
+                key: value
+                for key, value in git_environment().items()  # so that git in a test stays in the copy
+                if key != "LC_ALL" and not key.upper().startswith(_CREDENTIALS)
+            }
+            | {"CI": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+        )
         with tempfile.TemporaryFile() as log:
             process = subprocess.Popen(
                 command, shell=True, cwd=self.folder, env=environment,
@@ -132,3 +154,67 @@ def _kill_tree(process: "subprocess.Popen[bytes]") -> None:
     else:
         os.killpg(process.pid, signal.SIGKILL)
     process.wait()
+
+
+def _unlink(path: str | Path) -> None:
+    try:
+        os.unlink(path)
+    except PermissionError:  # Git marks its objects read-only, which stops Windows
+        os.chmod(path, 0o700)
+        os.unlink(path)
+
+
+def _is_link(entry: "os.DirEntry[str]") -> bool:
+    return entry.is_symlink() or _is_junction(entry)
+
+
+def _is_junction(entry: "os.DirEntry[str]") -> bool:
+    if sys.platform == "win32":
+        tag = entry.stat(follow_symlinks=False).st_reparse_tag
+        return tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+    return False
+
+
+def _remove(entry: "os.DirEntry[str]") -> None:
+    if _is_link(entry) or not entry.is_dir(follow_symlinks=False):
+        _unlink(entry.path)
+    else:
+        shutil.rmtree(entry.path, onerror=lambda _, path, __: _unlink(path))
+
+
+def _same(a: "os.DirEntry[str]", b: "os.DirEntry[str]") -> bool:
+    """Whether b can stay as it is. Folders can, because their content is compared next."""
+    if _is_link(a) or _is_link(b):
+        return _is_link(a) and _is_link(b) and os.readlink(a.path) == os.readlink(b.path)
+    if a.is_dir() or b.is_dir():
+        return a.is_dir() and b.is_dir()
+    one, other = os.stat(a.path), os.stat(b.path)
+    return (one.st_size, one.st_mtime_ns, one.st_mode) == (
+        other.st_size, other.st_mtime_ns, other.st_mode,
+    )  # fmt: skip
+
+
+def _mirror(source: Path, target: Path) -> None:
+    """Make target an exact copy of source, touching only what differs."""
+    target.mkdir(exist_ok=True)
+    with os.scandir(source) as found:
+        wanted = {entry.name: entry for entry in found}
+    with os.scandir(target) as found:
+        present = {entry.name: entry for entry in found}
+    for name, entry in list(present.items()):
+        if name not in wanted or not _same(wanted[name], entry):
+            _remove(entry)
+            del present[name]
+    for name, entry in wanted.items():
+        copy = target / name
+        if not _is_link(entry) and entry.is_dir():
+            _mirror(Path(entry.path), copy)
+        elif name not in present:
+            _copy(entry, copy)
+
+
+def _copy(entry: "os.DirEntry[str]", copy: Path) -> None:
+    if sys.platform == "win32" and _is_junction(entry):
+        _winapi.CreateJunction(os.readlink(entry.path).removeprefix("\\\\?\\"), str(copy))
+    else:
+        shutil.copy2(entry.path, copy, follow_symlinks=False)

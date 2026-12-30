@@ -105,6 +105,11 @@ def is_allowed(root: Path, relative: str) -> bool:
     return current.resolve().is_relative_to(root.resolve())
 
 
+def is_linked(root: Path, relative: str) -> bool:
+    """Whether a symbolic link or a Windows junction leads to a path. root must be resolved."""
+    return (root / relative).resolve() != root / relative
+
+
 def read_source(root: Path, relative: str) -> bytes | None:
     """The file's content, or None when it should not be indexed."""
     if not is_allowed(root, relative):

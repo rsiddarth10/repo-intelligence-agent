@@ -26,7 +26,7 @@ from repointel.investigate import investigation_prompt, issue_report
 from repointel.pull_request import base_branch, open_pull_request
 from repointel.search import search as run_search
 from repointel.tools import CodeTools
-from repointel.workspace import Workspace
+from repointel.workspace import Run, Workspace
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
 
@@ -324,6 +324,8 @@ def investigate(
 
 def _print_fix(fix: Fix) -> None:
     _print_answer(fix.cause)
+    if not fix.changes:
+        return
     typer.echo(f"\nProposed fix\n\n{fix.description}\n\n{fix.patch}")
     checked = fix.verification
     if checked is None:
@@ -365,6 +367,8 @@ def fix(
     repo = None if Path(path).is_dir() else parse_url(path)
     if pr and repo is None:
         raise _fail("--pr needs a GitHub URL instead of a folder.")
+    if test_command is not None and not test_command.strip():
+        raise _fail("--test-command is empty.")
     if pr and not test_command:
         raise _fail("--pr needs --test-command, because only a verified fix is published.")
     if setup_command and not test_command:
@@ -385,11 +389,12 @@ def fix(
         Workspace(opened.root) as workspace,
     ):
         if setup_command:
-            _require_success(workspace, setup_command, "The setup command failed")
+            _require_success(workspace.set_up(setup_command), "The setup command failed")
         if test_command and "{tests}" not in test_command:
             _step("running the tests on the unchanged code")
             _require_success(
-                workspace, test_command, "The test command already fails on the unchanged code"
+                workspace.run(test_command),
+                "The test command already fails on the unchanged code",
             )
         with _claude_errors():
             tools = ChangeTools(opened, embedder)
@@ -400,7 +405,7 @@ def fix(
         url = failure = None
         if not as_json:
             _print_fix(result)
-        if output:
+        if output and result.changes:
             try:
                 output.write_text(result.patch, encoding="utf-8", newline="\n")
             except OSError as error:
@@ -412,7 +417,7 @@ def fix(
                 url = open_pull_request(
                     GitHub(token), repo, opened.root, base, result, title, issue, token
                 )
-            except GitHubError as error:
+            except (GitHubError, OSError) as error:
                 failure = str(error)
         if as_json:
             verification = vars(result.verification) if result.verification else None
@@ -433,19 +438,22 @@ def fix(
             _print_usage(agent.usage)
     if failure:
         raise _fail(failure)
+    if result.interrupted:
+        with _github_errors(), _claude_errors():
+            raise result.interrupted
     if test_command and not result.verified:
         raise typer.Exit(1)
 
 
 @contextmanager
 def _github_errors() -> Iterator[None]:
+    """The same for GitHub, git, and files that can't be read or written."""
     try:
         yield
-    except GitHubError as error:
+    except (GitHubError, OSError) as error:
         raise _fail(str(error)) from error
 
 
-def _require_success(workspace: Workspace, command: str, message: str) -> None:
-    done = workspace.run(command)
+def _require_success(done: Run, message: str) -> None:
     if not done.passed:
         raise _fail(f"{message}:\n{done.output}")

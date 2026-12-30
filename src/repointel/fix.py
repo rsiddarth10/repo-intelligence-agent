@@ -1,6 +1,6 @@
 """Have Claude propose a fix with tests, and prove that the tests show the difference."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from repointel.agent import Agent, AgentError
 from repointel.changes import ChangeTools, is_test
@@ -59,7 +59,8 @@ class Fix:
     description: str
     changes: dict[str, bytes]
     patch: str
-    verification: Verification | None  # None when no test command was given
+    verification: Verification | None  # None when the tests were not run
+    interrupted: Exception | None = None  # what stopped the work, if this isn't the final result
 
     @property
     def verified(self) -> bool:
@@ -92,25 +93,30 @@ def verify(workspace: Workspace, changes: dict[str, bytes], command: str) -> Ver
 def propose_fix(
     agent: Agent, tools: ChangeTools, prompt: str, workspace: Workspace, command: str | None
 ) -> Fix:
-    cause = answer(agent, prompt)
-    tools.editing = True
-    description = agent.ask(WRITE_FIX)
-    if part := _missing(tools.changes()):
-        description = agent.ask(MISSING.format(part=part))
-    verification = None
-    for remaining in range(CORRECTIONS, -1, -1):
-        changes = tools.changes()
-        if part := _missing(changes):
-            raise AgentError(f"Claude proposed no {part}, so there is no fix to show.")
-        if command is None:
-            break
-        agent.on_step("running the tests without and with the fix")
-        verification = verify(workspace, changes, command)
-        if verification.problem is None or not remaining:
-            break
-        agent.on_step("not proven yet, asking for a correction")
-        description = agent.ask(
-            CORRECT.format(problem=verification.problem, output=verification.output)
-        )
-    workspace.apply(changes)
-    return Fix(cause, description, changes, workspace.patch(), verification)
+    """Returns what there is when something goes wrong halfway, because it was paid for."""
+    result = Fix(answer(agent, prompt), "", {}, "", None)
+    try:
+        tools.editing = True
+        description = agent.ask(WRITE_FIX)
+        if part := _missing(tools.changes()):
+            description = agent.ask(MISSING.format(part=part))
+        for remaining in range(CORRECTIONS, -1, -1):
+            changes = tools.changes()
+            if part := _missing(changes):
+                raise AgentError(f"Claude proposed no {part}, so there is no fix to show.")
+            workspace.apply(changes)
+            result = Fix(result.cause, description, changes, workspace.patch(), None)
+            if command is None:
+                break
+            agent.on_step("running the tests without and with the fix")
+            verification = verify(workspace, changes, command)
+            result = replace(result, verification=verification)
+            if verification.problem is None or not remaining:
+                break
+            agent.on_step("not proven yet, asking for a correction")
+            description = agent.ask(
+                CORRECT.format(problem=verification.problem, output=verification.output)
+            )
+    except Exception as error:
+        return replace(result, interrupted=error)
+    return result

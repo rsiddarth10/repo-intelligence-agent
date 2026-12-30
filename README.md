@@ -42,7 +42,7 @@ For private repositories, sign in with `gh auth login` or set `GITHUB_TOKEN`.
 
 | Command | What it does | Uses Claude |
 | --- | --- | --- |
-| `repointel index <repo>` | Build or update the index. The other commands also do this. | |
+| `repointel index <repo>` | Build or update the index. The commands below also do this, except `chunks`. | |
 | `repointel search <repo> "<query>"` | Find code by name, keyword or meaning | |
 | `repointel deps <repo> <file>` | What a file imports, and what depends on it | |
 | `repointel refs <repo> <symbol>` | Where a symbol is defined and used | |
@@ -59,7 +59,7 @@ Useful options: `--no-vectors` skips the embedding model (a download of about 70
 repointel fix https://github.com/you/shop --issue 12 --test-command "python -m pytest {tests}" --pr
 ```
 
-`{tests}` stands for the new test files. Leave it out to run the whole suite, which also catches regressions. The command runs in a temporary copy, first with only the new tests and then with the fix. `--pr` opens a draft pull request if that proves the fix.
+`{tests}` stands for the new test files. Leave it out to run the whole suite, which also catches regressions. The command runs in a temporary copy, first with only the new tests and then with the fix. Both runs start from the same files; anything a test keeps elsewhere, such as in a database, is not reset. `--pr` opens a draft pull request if that proves the fix. The test command is quoted there, so keep passwords out of it.
 
 Python projects that are installed in editable mode import the original code instead of the copy, so the fix would look unproven. Set `PYTHONPATH` in the test command, or install the copy with `--setup-command`.
 
