@@ -72,11 +72,8 @@ class Workspace:
         self.close()
 
     def close(self) -> None:
-        def ignore(function: object, path: str, _: object) -> None:
-            with suppress(OSError):  # a leftover in the temporary folder is harmless
-                _unlink(path)
-
-        shutil.rmtree(self._parent, onerror=ignore)
+        with suppress(OSError):  # a leftover in the temporary folder is harmless
+            _remove_folder(self._parent)
 
     def set_up(self, command: str) -> Run:
         """Run a command whose results every later run starts from."""
@@ -90,8 +87,17 @@ class Workspace:
         self._changed = list(changes)
         for path, content in changes.items():
             target = self.folder / path
+            # The setup command can have put a link here that leads to the user's files.
+            if not target.parent.resolve().is_relative_to(self.folder.resolve()):
+                raise OSError(f"{path} can't be written, because a link leads out of the copy.")
             target.parent.mkdir(parents=True, exist_ok=True)
+            mode = None
+            if os.path.lexists(target):
+                mode = target.stat().st_mode if target.exists() else None
+                _unlink(target)  # a new file, in case this one is read-only or a link
             target.write_bytes(content)
+            if mode is not None:
+                target.chmod(mode | stat.S_IWUSR)
 
     def patch(self) -> str:
         """The applied changes as a patch for `git apply`."""
@@ -160,6 +166,8 @@ def _unlink(path: str | Path) -> None:
     try:
         os.unlink(path)
     except PermissionError:  # Git marks its objects read-only, which stops Windows
+        if os.name != "nt" or os.path.islink(path):  # chmod would change what a link leads to
+            raise
         os.chmod(path, 0o700)
         os.unlink(path)
 
@@ -179,7 +187,17 @@ def _remove(entry: "os.DirEntry[str]") -> None:
     if _is_link(entry) or not entry.is_dir(follow_symlinks=False):
         _unlink(entry.path)
     else:
-        shutil.rmtree(entry.path, onerror=lambda _, path, __: _unlink(path))
+        _remove_folder(entry.path)
+
+
+def _remove_folder(folder: str | Path) -> None:
+    """Remove a real folder without following the links in it."""
+    os.chmod(folder, 0o700)  # tests can leave read-only folders behind
+    with os.scandir(folder) as found:
+        entries = list(found)
+    for entry in entries:
+        _remove(entry)
+    os.rmdir(folder)
 
 
 def _same(a: "os.DirEntry[str]", b: "os.DirEntry[str]") -> bool:
@@ -197,6 +215,7 @@ def _same(a: "os.DirEntry[str]", b: "os.DirEntry[str]") -> bool:
 def _mirror(source: Path, target: Path) -> None:
     """Make target an exact copy of source, touching only what differs."""
     target.mkdir(exist_ok=True)
+    os.chmod(target, 0o700)
     with os.scandir(source) as found:
         wanted = {entry.name: entry for entry in found}
     with os.scandir(target) as found:
@@ -211,6 +230,7 @@ def _mirror(source: Path, target: Path) -> None:
             _mirror(Path(entry.path), copy)
         elif name not in present:
             _copy(entry, copy)
+    shutil.copymode(source, target)
 
 
 def _copy(entry: "os.DirEntry[str]", copy: Path) -> None:

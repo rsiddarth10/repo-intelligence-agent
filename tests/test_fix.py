@@ -1,3 +1,4 @@
+import dataclasses
 import inspect
 import json
 import os
@@ -211,6 +212,27 @@ def test_F007_AC2_windows_line_breaks_from_claude_are_not_doubled(write):
         }
 
 
+def test_F007_AC2_links_made_by_the_setup_are_not_written_through(repo, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "a.py").write_text("mine\n")
+    with Workspace(repo) as workspace:
+        if sys.platform == "win32":
+            import _winapi
+
+            _winapi.CreateJunction(str(outside), str(workspace.folder / "tests"))
+        else:
+            (workspace.folder / "tests").symlink_to(outside)
+            (workspace.folder / "file.py").symlink_to(outside / "a.py")
+        assert workspace.set_up("exit 0").passed
+        for path in ("tests/a.py", "tests/new/b.py"):
+            with pytest.raises(OSError, match="leads out of the copy"):
+                workspace.apply({path: b"x\n"})
+        workspace.apply({"file.py": b"x\n"})
+        workspace.apply({})
+    assert [(p.name, p.read_text()) for p in outside.iterdir()] == [("a.py", "mine\n")]
+
+
 def test_F007_AC2_each_proposal_starts_from_the_original(repo):
     with Workspace(repo) as workspace:
         workspace.apply({"cart.py": b"x\n", "new/a.py": b"y\n"})
@@ -373,6 +395,16 @@ def test_F007_AC4_setup_command_runs_first_and_must_succeed(fix, claude):
     assert len(claude.requests) == asked
 
 
+@pytest.mark.parametrize("value", [None, "en_US.UTF-8"])
+def test_F007_AC4_the_users_language_setting_is_kept(repo, monkeypatch, value):
+    monkeypatch.delenv("LC_ALL", raising=False)
+    if value:
+        monkeypatch.setenv("LC_ALL", value)
+    with Workspace(repo) as workspace:
+        script = "import os; print(os.environ.get('LC_ALL'))"
+        assert workspace.run(f'"{sys.executable}" -c "{script}"').output == str(value)
+
+
 def test_F007_AC4_default_time_limit_is_ten_minutes():
     assert inspect.signature(Workspace.run).parameters["time_limit"].default == 600
 
@@ -474,6 +506,37 @@ def test_F007_AC5_junctions_made_by_the_setup_survive(repo, tmp_path):
         workspace.apply({})
         assert os.path.samefile(workspace.folder / "link", workspace.folder / "store")
         assert list((workspace.folder / "store").iterdir()) == []
+
+
+def test_F007_AC5_read_only_files_can_be_changed(fix, repo):
+    (repo / "cart.py").chmod(0o444)
+    result = fix((EDIT, ADD_TEST), (text("Done."),), arguments=["--test-command", RUN_TESTS])
+    (repo / "cart.py").chmod(0o644)
+    assert result.exit_code == 0, result.output
+    assert "Verified" in result.stdout
+    assert (repo / "cart.py").read_text() == BUGGY
+
+
+def test_F007_AC5_read_only_folders_are_reset(repo):
+    make = "import os; os.makedirs('a/b'); open('a/b/c', 'w').close(); [os.chmod(p, 0o500) for p in ('a/b', 'a')]"
+    with Workspace(repo) as workspace:
+        assert workspace.run(f'"{sys.executable}" -c "{make}"').passed
+        workspace.apply({})
+        assert not (workspace.folder / "a").exists()
+        assert workspace.run(f'"{sys.executable}" -c "{make}"').passed
+    assert not workspace.folder.parent.exists()
+
+
+def test_F007_AC5_tests_that_could_not_finish_are_reported(fix, monkeypatch):
+    def broken(*_):
+        raise OSError("file in use")
+
+    monkeypatch.setattr("repointel.fix.verify", broken)
+    result = fix((EDIT, ADD_TEST), (text("Done."),), arguments=["--test-command", RUN_TESTS])
+    assert result.exit_code == 1
+    assert "NOT VERIFIED: the tests did not finish" in result.stdout
+    assert "diff --git a/cart.py" in result.stdout
+    assert "file in use" in result.stderr
 
 
 def test_F007_AC5_proposal_survives_an_error_during_the_correction(fix, claude, tmp_path):
@@ -607,6 +670,26 @@ def test_F007_AC7_pull_request_has_one_commit_and_an_explanation(published):
         assert harmful not in request["body"]
     assert "@total" not in request["title"]
     assert git("show", "main:cart.py") == BUGGY
+
+
+def test_F007_AC7_ignored_folders_and_strict_line_endings(published, tmp_path, monkeypatch):
+    git, client, _ = published
+    shop = Repo("octo", "shop")
+    clone = tmp_path / "clone"
+    git("clone", "-q", ".", str(clone))
+    (clone / ".gitignore").write_text("gen/\n")
+    (clone / "gen").mkdir()
+    (clone / "gen" / "cart.py").write_text(BUGGY)
+    for arguments in (["add", "-f", "."], ["commit", "-qm", "two"], ["push", "-q"]):
+        subprocess.run(["git", *arguments], cwd=clone, check=True)
+    config = tmp_path / "config"
+    config.write_text("[core]\n\tautocrlf = true\n\tsafecrlf = true\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    changes = {"gen/cart.py": FIXED.encode(), "test_cart.py": NEW_TEST.encode()}
+    proposal = dataclasses.replace(make_fix(), changes=changes)
+    open_pull_request(client, shop, fetch(shop), "main", proposal, "t", None, None)
+    (branch,) = [name for name in git("branch").split() if name.startswith("repointel/")]
+    assert git("show", f"{branch}:gen/cart.py") == FIXED
 
 
 def test_F007_AC7_only_the_push_gets_the_token(published, monkeypatch):

@@ -328,7 +328,9 @@ def _print_fix(fix: Fix) -> None:
         return
     typer.echo(f"\nProposed fix\n\n{fix.description}\n\n{fix.patch}")
     checked = fix.verification
-    if checked is None:
+    if checked is None and fix.interrupted:
+        typer.echo("NOT VERIFIED: the tests did not finish.")
+    elif checked is None:
         typer.echo("NOT VERIFIED: the tests were not run. Use --test-command to run them.")
     elif checked.problem:
         typer.echo(f"NOT VERIFIED: {checked.problem}\n\n{checked.output}")

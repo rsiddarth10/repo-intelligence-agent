@@ -66,7 +66,7 @@ def open_pull_request(
             target = tree / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
-        run_git(tree, "-c", "core.safecrlf=false", "add", "--", *fix.changes)
+        run_git(tree, "-c", "core.safecrlf=false", "add", "--force", "--", *fix.changes)
         run_git(tree, "commit", "--quiet", "--no-gpg-sign", "-m", subject)
         run_git(tree, "push", "--quiet", repo.clone_url, f"HEAD:refs/heads/{branch}", token=token)
     except GitHubError as error:
