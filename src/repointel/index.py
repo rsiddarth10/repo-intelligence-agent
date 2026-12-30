@@ -17,7 +17,7 @@ from repointel.graph import Resolver
 from repointel.parsing import Symbol
 
 # Increase when the tables or the way files are chunked change; old indexes are then rebuilt.
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 EMBED_BATCH = 64
 
 SCHEMA = """
@@ -34,10 +34,12 @@ CREATE TABLE imports (
 );
 CREATE INDEX imports_by_path ON imports (path);
 CREATE TABLE links (
-    path TEXT NOT NULL, line INTEGER NOT NULL, module TEXT NOT NULL, target TEXT
+    path TEXT NOT NULL, line INTEGER NOT NULL, module TEXT NOT NULL, target TEXT,
+    part TEXT NOT NULL  -- the name imported from the module, where that is a file itself
 );
 CREATE TABLE bindings (
-    path TEXT NOT NULL, local TEXT NOT NULL, module TEXT NOT NULL, original TEXT NOT NULL
+    path TEXT NOT NULL, local TEXT NOT NULL, module TEXT NOT NULL, original TEXT NOT NULL,
+    scope TEXT NOT NULL
 );
 CREATE INDEX bindings_by_path ON bindings (path);
 CREATE INDEX links_by_path ON links (path);
@@ -185,8 +187,8 @@ class Index:
             [(path, i.line, i.module, " ".join(i.names)) for i in parsed.imports],
         )
         self.db.executemany(
-            "INSERT INTO bindings VALUES (?, ?, ?, ?)",
-            [(path, b.local, b.module, b.original) for b in parsed.bindings],
+            "INSERT INTO bindings VALUES (?, ?, ?, ?, ?)",
+            [(path, b.local, b.module, b.original, b.scope) for b in parsed.bindings],
         )
         self.db.executemany(
             "INSERT INTO uses VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -208,10 +210,11 @@ class Index:
         resolver = Resolver(files, self._go_modules(files))
         self.db.execute("DELETE FROM links")
         for path, line, module, names in self.db.execute("SELECT * FROM imports").fetchall():
-            targets: list[str | None] = [*resolver.resolve(path, module, tuple(names.split()))]
+            found = resolver.resolve(path, module, tuple(names.split()))
+            targets: list[tuple[str | None, str]] = [*found.items()]
             self.db.executemany(
-                "INSERT INTO links VALUES (?, ?, ?, ?)",
-                [(path, line, module, target) for target in targets or [None]],
+                "INSERT INTO links VALUES (?, ?, ?, ?, ?)",
+                [(path, line, module, *target) for target in targets or [(None, "")]],
             )
 
     def _go_modules(self, files: set[str]) -> dict[str, str]:

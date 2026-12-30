@@ -650,6 +650,161 @@ CASES = {
             "m.js": "const lib = require('./lib');\nconst sum = require('./lib').total;\nlib.total(); // LINK\nsum(); // LINK\n",
         },
     ),
+    "import inside one function": (
+        "load",
+        {
+            "impl.py": "def load(): pass  # impl\n",
+            "m.py": "from impl import other\ndef f():\n    from impl import load\n    load()  # LINK\n"
+            "def g():\n    load()  # NAME\n",
+        },
+    ),
+    "outside import inside one function": (
+        "join",
+        {
+            "m.py": "def join(): pass\ndef f():\n    from os.path import join\n    join()\njoin()  # LINK\n"
+        },
+    ),
+    "require inside one function": (
+        "load",
+        {
+            "impl.js": "exports.other = 1;\n",
+            "m.js": "function load() {}\nfunction f() {\n const { load } = require('fs');\n load();\n}\nload(); // LINK\n",
+        },
+    ),
+    "fallback for an outside import": (
+        "cache",
+        {
+            "m.py": "try:\n    from functools import cache\nexcept ImportError:\n    def cache(f): return f\n"
+            "cache(1)  # NAME\n"
+        },
+    ),
+    "fallback in the file that is imported": (
+        "cache",
+        {
+            "compat.py": "try:\n    from functools import cache\nexcept ImportError:\n    def cache(f): return f\n",
+            "m.py": "from compat import cache\ncache(1)  # NAME\n",
+        },
+    ),
+    "fallback for an import": (
+        "cache",
+        {
+            "fast.py": "def cache(): pass\n",
+            "m.py": "try:\n    from fast import cache\nexcept ImportError:\n    def cache(f): return f\n"
+            "cache(1)  # NAME\n",
+        },
+    ),
+    "member beside an import": (
+        "render",
+        {
+            "utils.py": "def render(): pass\n",
+            "m.py": "from utils import render\nclass V(View):\n    def f(self):\n        self.render()  # NAME\n",
+        },
+    ),
+    "inherited member beside an outside import": (
+        "Base.sleep",
+        {
+            "b.py": "class Base:\n    def sleep(self): pass\n",
+            "m.py": "from time import sleep\nfrom b import Base\nclass V(Base):\n    def f(self):\n"
+            "        self.sleep()  # NAME\n",
+        },
+    ),
+    "inherited member beside an import in JavaScript": (
+        "get",
+        {
+            "lib.js": "export function get() {}\n",
+            "m.js": "import { get } from './lib';\nclass A extends B {\n f() {\n  this.get(); // NAME\n }\n}\n",
+        },
+    ),
+    "file with the name of a class": (
+        "Image",
+        {
+            "pkg/__init__.py": "",
+            "pkg/Image.py": "class Image: pass\ndef open(): pass\n",
+            "pkg/m.py": "from . import Image\nImage.open()\nImage.Image()  # LINK\n",
+        },
+    ),
+    "package that exports a class from a file of that name": (
+        "Image",
+        {
+            "pkg/__init__.py": "from .Image import Image\n",
+            "pkg/Image.py": "class Image: pass\n",
+            "m.py": "from pkg import Image\nImage()  # LINK\n",
+        },
+    ),
+    "path alias": (
+        "save",
+        {
+            "src/lib/api.ts": "export function save() {}\n",
+            "src/m.ts": "import { save } from '@/lib/api';\nsave(); // NAME\n",
+            "src/n.ts": "import * as api from '@/lib/api';\napi.save(); // NAME\n",
+            "src/o.ts": "import { save as store } from '@/lib/api';\nstore(); // NAME\n",
+            "src/p.ts": "import { save } from 'outside';\nsave();\n",
+        },
+    ),
+    "package imported by its own name": (
+        "save",
+        {
+            "package.json": '{ "name": "shop" }\n',
+            "src/index.ts": "export function save() {}\n",
+            "tests/m.ts": "import { save } from 'shop';\nsave(); // NAME\n",
+        },
+    ),
+    "source folder that is not found": (
+        "total",
+        {
+            "python/pkg/lib.py": "def total(): pass\n",
+            "tests/t.py": "from pkg.lib import total\ntotal()  # NAME\n",
+        },
+    ),
+    "renamed CommonJS export": (
+        "total",
+        {
+            "a.js": "function total() {}\nmodule.exports = {\n sum: total, // LINK\n};\n",
+            "m.js": "const { sum } = require('./a');\nsum(); // LINK\nconst a = require('./a');\na.sum(); // LINK\n",
+        },
+    ),
+    "renamed member of exports": (
+        "total",
+        {
+            "a.js": "function total() {}\nexports.sum = total; // LINK\n",
+            "m.js": "const a = require('./a');\na.sum(); // LINK\n",
+        },
+    ),
+    "renamed member of a default object": (
+        "del",
+        {
+            "a.js": "function del() {}\nexport default {\n remove: del, // LINK\n};\n",
+            "m.js": "import api from './a';\napi.remove(); // LINK\n",
+        },
+    ),
+    "key of a Python dictionary": (
+        "NotFound",
+        {
+            "e.py": "class NotFound(Exception): pass\n",
+            "m.py": "from e import NotFound\nCODES = {NotFound: 404}  # LINK\n",
+        },
+    ),
+    "Java class with a constructor": (
+        "Cart",
+        {
+            "s/Cart.java": "package s;\npublic class Cart { public Cart() {} }\n",
+            "t/M.java": "package t;\nimport s.Cart;\nclass M {\n Cart c = new Cart(); // LINK\n}\n",
+        },
+    ),
+    "method reference in Java": (
+        "total",
+        {
+            "Item.java": "class Item { int total() { return 1; } }\n",
+            "M.java": "class M { int f() {\n int total = s.mapToInt(Item::total).sum(); // LINK\n return total;\n} }\n",
+        },
+    ),
+    "result of an outside function": (
+        "render",
+        {
+            "m.py": "import copy\nclass V:\n    def render(self): pass\n    def f(self):\n"
+            "        copy.copy(self).render()  # NAME\n"
+        },
+    ),
 }
 
 

@@ -30,27 +30,30 @@ class Resolver:
             if path.endswith(".java"):
                 self.java_by_name[PurePosixPath(path).stem].append(path)
 
-    def resolve(self, path: str, module: str, names: tuple[str, ...]) -> list[str]:
-        """Target files, or nothing when the import is external."""
+    def resolve(self, path: str, module: str, names: tuple[str, ...]) -> dict[str, str]:
+        """Target files, or nothing when the import is external.
+
+        The value is the imported name where that is a file: `b` in `from a import b` for a/b.py.
+        """
         language = language_of(path)
         if language == "python":
-            found = self._python(path, module, names)
-        elif language == "go":
+            return {t: n for t, n in self._python(path, module, names).items() if t != path}
+        if language == "go":
             found = self._go(module)
         elif language == "java":
             found = self._java(module, names)
         else:
             found = self._javascript(path, module)
-        return [target for target in dict.fromkeys(found) if target != path]
+        return {target: "" for target in found if target != path}
 
-    def _python(self, path: str, module: str, names: tuple[str, ...]) -> list[str]:
+    def _python(self, path: str, module: str, names: tuple[str, ...]) -> dict[str, str]:
         folder = posixpath.dirname(path)
         dots = len(module) - len(module.lstrip("."))
         parts = [p for p in module.lstrip(".").split(".") if p]
         if dots:
             for _ in range(dots - 1):
                 if not folder:
-                    return []
+                    return {}
                 folder = posixpath.dirname(folder)
             roots = [folder]
         else:
@@ -65,12 +68,14 @@ class Resolver:
         for root in roots:
             base = posixpath.join(root, *parts)
             # `from package import module` names a file; `from module import thing` doesn't.
-            submodules = [t for n in names if (t := self._python_module(posixpath.join(base, n)))]
+            submodules = {
+                t: n for n in names if (t := self._python_module(posixpath.join(base, n)))
+            }
             own = self._python_module(base)
             if own or submodules:
                 named_all = len(submodules) == len(names) and names
-                return submodules if named_all or not own else [own, *submodules]
-        return []
+                return submodules if named_all or not own else {own: "", **submodules}
+        return {}
 
     def _python_module(self, base: str) -> str | None:
         candidates = (f"{base}.py", posixpath.join(base, "__init__.py"), f"{base}.pyi")
@@ -208,7 +213,7 @@ class Graph:
                 if access == FIELD and all(d.kind == "method" for d in candidates or wanted):
                     continue
                 if candidates is None:
-                    if local != name:
+                    if local != name and not names.stands_for(path, local, name):
                         continue
                 elif not candidates & wanted:
                     continue

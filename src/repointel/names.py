@@ -1,14 +1,59 @@
 """Work out which definition a name refers to, by following imports and exports."""
 
 import posixpath
+import re
 import sqlite3
+import sys
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import PurePosixPath
 
 from repointel.parsing import language_of
 from repointel.references import BARE, DEFAULT, EVERY, OWN, WHOLE, enclosing
 
+NODE_MODULES = {
+    "assert",
+    "async_hooks",
+    "buffer",
+    "child_process",
+    "cluster",
+    "console",
+    "constants",
+    "crypto",
+    "dgram",
+    "dns",
+    "domain",
+    "events",
+    "fs",
+    "http",
+    "http2",
+    "https",
+    "inspector",
+    "module",
+    "net",
+    "os",
+    "path",
+    "perf_hooks",
+    "process",
+    "punycode",
+    "querystring",
+    "readline",
+    "repl",
+    "stream",
+    "string_decoder",
+    "sys",
+    "timers",
+    "tls",
+    "tty",
+    "url",
+    "util",
+    "v8",
+    "vm",
+    "wasi",
+    "worker_threads",
+    "zlib",
+}
 CONTAINERS = {"class", "interface", "enum", "type"}
 
 
@@ -19,6 +64,10 @@ class Definition:
     end: int
     kind: str
     qualname: str
+
+
+# Stands beside a definition that may not be the one in use.
+_ALTERNATIVE = Definition("", 0, 0, "", "")
 
 
 @dataclass(frozen=True)
@@ -34,18 +83,18 @@ class Names:
 
     def __init__(self, db: sqlite3.Connection) -> None:
         self.db = db
-        self.bindings: dict[str, dict[str, list[tuple[str, str]]]] = defaultdict(
-            lambda: defaultdict(list)
-        )
-        for path, local, module, original in db.execute(
-            "SELECT path, local, module, original FROM bindings"
+        # (file, function) -> local name -> [(module, original name)]
+        self.bindings: dict[tuple[str, str], dict[str, list[tuple[str, str]]]] = {}
+        for path, scope, local, module, original in db.execute(
+            "SELECT path, scope, local, module, original FROM bindings"
         ):
-            self.bindings[path][local].append((module, original))
-        self.targets: dict[tuple[str, str], list[str]] = defaultdict(list)
-        for path, module, target in db.execute(
-            "SELECT DISTINCT path, module, target FROM links WHERE target IS NOT NULL"
+            here = self.bindings.setdefault((path, scope), {})
+            here.setdefault(local, []).append((module, original))
+        self.targets: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
+        for path, module, target, part in db.execute(
+            "SELECT DISTINCT path, module, target, part FROM links WHERE target IS NOT NULL"
         ):
-            self.targets[path, module].append(target)
+            self.targets[path, module].append((target, part))
         self.neighbours: dict[tuple[str, str | None], list[str]] = defaultdict(list)
         for (path,) in db.execute("SELECT path FROM files"):
             if language_of(path) in {"go", "java"}:
@@ -72,6 +121,15 @@ class Names:
             pending += new
         return found
 
+    def stands_for(self, path: str, local: str, name: str) -> bool:
+        """Whether a file imports `name` as `local`, wherever from."""
+        return name != DEFAULT and any(
+            original == name
+            for (file, _), names in self.bindings.items()
+            if file == path
+            for _, original in names.get(local, ())
+        )
+
     def resolve(
         self, path: str, name: str, scope: str, access: str, holder: str
     ) -> set[Definition] | None:
@@ -79,7 +137,51 @@ class Names:
             return self._bare(path, name, scope)
         if access == OWN:
             return self._own(path, name, scope)
-        return self._member(path, holder, name) if holder else None
+        return self._member(path, holder, name, scope) if holder else None
+
+    @cached_property
+    def _repository_names(self) -> set[str]:
+        """Names of folders, files and packages. An import that mentions one may be internal."""
+        found: set[str] = set()
+        for (path,) in self.db.execute("SELECT path FROM files"):
+            file = PurePosixPath(path)
+            found.update(file.parts[:-1])
+            found.add(file.name.partition(".")[0])
+        for (text,) in self.db.execute(
+            "SELECT text FROM chunks WHERE path = 'package.json' OR path LIKE '%/package.json'"
+        ):
+            if match := re.search(r'"name"\s*:\s*"([^"]+)"', text):
+                found.update(_segments(match[1]))
+        return found
+
+    def _is_outside(self, path: str, module: str) -> bool:
+        """Whether an import that leads to no file certainly leaves the repository."""
+        if module.startswith("."):
+            return False  # a missing file
+        language = language_of(path)
+        first = module.partition("." if language == "python" else "/")[0]
+        if language == "java":
+            return True  # the package and class would have been found
+        if language == "python":
+            return first in sys.stdlib_module_names or first not in self._repository_names
+        if language == "go" and "." not in first:
+            return True
+        if module.startswith("node:") or first in NODE_MODULES:
+            return True
+        return not self._repository_names & set(_segments(module))
+
+    def _origins(self, path: str, scope: str, name: str) -> list[tuple[str, str]]:
+        """The imports of a name directly in this function, or in the file itself."""
+        return [o for o in self.bindings.get((path, scope), {}).get(name, ()) if o[0]]
+
+    def _sources(self, path: str, module: str, original: str) -> tuple[list[str], list[str]]:
+        """Files in which to look the name up, and files that the name stands for itself."""
+        targets = self.targets.get((path, module), [])
+        modules = [t for t, part in targets if part and part == original]
+        files = [t for t, part in targets if not part]
+        # A package can define or import something with the name of one of its files.
+        files += [p for t in modules if (p := _package_file(t)) != path and p not in files]
+        return files, modules
 
     def _in_file(self, path: str) -> dict[str, list[Definition]]:
         """The definitions of a file by the last part of their name."""
@@ -104,42 +206,50 @@ class Names:
 
     def _bare(self, path: str, name: str, scope: str) -> set[Definition] | None:
         own = self._in_file(path).get(name, [])
-        for outer in enclosing(scope):
-            # Methods need an object, except in the body of their class.
-            in_class = self._is_class(path, outer) and outer == scope
-            if inner := {
-                d
-                for d in own
-                if d.qualname == f"{outer}.{name}" and (d.kind != "method" or in_class)
-            }:
-                return inner
-        if name in self.bindings[path] and self._imported(path, name):
-            return self._through_import(path, name)
-        if here := self._top_level(path, name):
-            return here
+        for outer in [*enclosing(scope), ""]:
+            if outer:
+                # Methods need an object, except in the body of their class.
+                in_class = outer == scope and self._is_class(path, outer)
+                here = {
+                    d
+                    for d in own
+                    if d.qualname == f"{outer}.{name}"
+                    and (d.kind != "method" or (in_class and not _is_constructor(d)))
+                }
+            else:
+                here = self._top_level(path, name)
+            if origins := self._origins(path, outer, name):
+                imported = self._through_imports(path, origins)
+                if not here or language_of(path) != "python":
+                    return imported
+                # `try: from x import f` with `def f` as the fallback: it can be either.
+                return imported | here if imported else None
+            if here:
+                return here
         beside: set[Definition] = set()
         for neighbour in self._package(path):
             beside |= self._top_level(neighbour, name)
         return beside or self._through_stars(path, name, set()) or None
 
-    def _imported(self, path: str, name: str) -> bool:
-        return any(module for module, _ in self.bindings[path][name])
-
-    def _through_import(self, path: str, name: str) -> set[Definition] | None:
+    def _through_imports(self, path: str, origins: list[tuple[str, str]]) -> set[Definition] | None:
         """What an imported name stands for."""
         found: set[Definition] = set()
-        outside = True
-        for module, original in self.bindings[path][name]:
-            files = self.targets.get((path, module), [])
-            outside = outside and not files
-            for file in files:
-                found |= self._exported(file, original, set())
-        return found if found or outside else None
+        elsewhere = False
+        for module, original in origins:
+            files, modules = self._sources(path, module, original)
+            exported = {d for f in files for d in self._exported(f, original, set())}
+            if exported:
+                found |= exported
+            elif modules or (not files and self._is_outside(path, module)):
+                elsewhere = True  # a file or something external, so none of the definitions
+            else:
+                return None
+        return None if found and elsewhere else found
 
     def _through_stars(self, path: str, name: str, seen: set[tuple[str, str]]) -> set[Definition]:
         found: set[Definition] = set()
-        for module, _ in self.bindings[path].get(EVERY, ()):
-            for file in self.targets.get((path, module), ()):
+        for module, _ in self._origins(path, "", EVERY):
+            for file, _ in self.targets.get((path, module), ()):
                 found |= self._exported(file, name, seen)
         return found
 
@@ -149,12 +259,13 @@ class Names:
             return set()
         seen.add((file, name))
         if language_of(file) == "java":  # static imports take methods
-            return set(self._in_file(file).get(name, ()))
+            return {d for d in self._in_file(file).get(name, ()) if not _is_constructor(d)}
         if here := self._top_level(file, name):
-            return here
+            fallback = language_of(file) == "python" and self._origins(file, "", name)
+            return here | {_ALTERNATIVE} if fallback else here
         found: set[Definition] = set()
-        for module, original in self.bindings[file].get(name, ()):
-            for target in self.targets.get((file, module), ()) if module else (file,):
+        for module, original in self.bindings.get((file, ""), {}).get(name, ()):
+            for target in self._sources(file, module, original)[0] if module else (file,):
                 found |= self._exported(target, original, seen)
         return found or self._through_stars(file, name, seen)
 
@@ -173,8 +284,8 @@ class Names:
         for outer in enclosing(scope):
             if self._is_class(path, outer) and (found := self._members(path, outer, name)):
                 return found
-        if name in self.bindings[path] and self._imported(path, name):
-            return self._through_import(path, name)  # a static import in Java
+        if language_of(path) == "java" and (origins := self._origins(path, "", name)):
+            return self._through_imports(path, origins)  # a static import
         return None
 
     def _members(self, path: str, owner: str, name: str) -> set[Definition]:
@@ -187,8 +298,8 @@ class Names:
             if d.qualname == f"{owner}.{name}"
         }
 
-    def _member(self, path: str, holder: str, name: str) -> set[Definition] | None:
-        found = self._object(path, holder)
+    def _member(self, path: str, holder: str, name: str, scope: str) -> set[Definition] | None:
+        found = self._object(path, holder, scope)
         if isinstance(found, _Module):
             exported: set[Definition] = set()
             for file in found.files:
@@ -200,37 +311,60 @@ class Names:
                 members |= self._members(owner.path, owner.qualname, name)
         return members or None
 
-    def _object(self, path: str, holder: str) -> _Module | set[Definition] | None:
+    def _object(self, path: str, holder: str, scope: str) -> _Module | set[Definition] | None:
         """What `a.Cart` means here: a module, or definitions."""
-        if holder in self.bindings[path] and (
-            module := self._as_module(path, self.bindings[path][holder])
-        ):
-            return module
+        if holder.endswith("()"):
+            made = self._object(path, holder[:-2], scope)
+            # Creating a Cart gives a Cart, but any other function can return anything.
+            return None if isinstance(made, _Module) else made
+        for level in [*enclosing(scope), ""]:
+            if origins := self._origins(path, level, holder):
+                if module := self._as_module(path, origins):
+                    return module
+                break
         outer, _, last = holder.rpartition(".")
         if not outer:
-            return self._bare(path, holder, "")
-        found = self._object(path, outer)
+            return self._bare(path, holder, scope)
+        found = self._object(path, outer, scope)
         if found == _Module(()):
             return found
-        return self._member(path, outer, last)
+        return self._member(path, outer, last, scope)
 
     def _as_module(self, path: str, origins: list[tuple[str, str]]) -> _Module | None:
-        files: list[str] = []
+        found: list[str] = []
+        outside = False
         for module, original in origins:
-            targets = self.targets.get((path, module), [])
-            if original not in {WHOLE, DEFAULT}:
-                # `from package import module` names a file.
-                targets = [t for t in targets if original in _module_names(t)]
-                if not targets or language_of(path) != "python":
+            files, modules = self._sources(path, module, original)
+            if original in {WHOLE, DEFAULT}:
+                modules = files
+                if not files and not self._is_outside(path, module):
                     return None
-            files += targets
-        if files and all(original == DEFAULT for _, original in origins):
-            exported = {d for f in files for d in self._exported(f, DEFAULT, set())}
+                outside = outside or not files
+            elif not modules or any(self._exported(f, original, set()) for f in files):
+                return None
+            found += modules
+        if found and outside:
+            return None
+        if found and all(original == DEFAULT for _, original in origins):
+            exported = {d for f in found for d in self._exported(f, DEFAULT, set())}
             if any(d.kind in CONTAINERS for d in exported):
                 return None  # `Cart.total` where the default export is the class Cart
-        return _Module(tuple(files))
+        return _Module(tuple(found))
 
 
-def _module_names(path: str) -> set[str]:
-    file = PurePosixPath(path)
-    return {file.parent.name} if file.stem == "__init__" else {file.stem}
+def _package_file(module: str) -> str:
+    """The `__init__.py` of the package that a Python file is in."""
+    file = PurePosixPath(module)
+    folder = file.parent.parent if file.stem == "__init__" else file.parent
+    return (folder / "__init__.py").as_posix()
+
+
+def _is_constructor(definition: Definition) -> bool:
+    """`Cart.Cart` in Java."""
+    outer, _, name = definition.qualname.rpartition(".")
+    return definition.kind == "method" and outer.rpartition(".")[2] == name
+
+
+def _segments(module: str) -> list[str]:
+    """`lib` and `api` in `@/lib/api`."""
+    return [s for s in re.split(r"[/@~#$]+", module) if s]

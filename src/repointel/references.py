@@ -1,7 +1,7 @@
 """Extract imports and uses of names from a syntax tree."""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from tree_sitter import Node
 
@@ -24,11 +24,13 @@ class Binding:
     `original` is its name in `module`: `WHOLE` for the module itself, `DEFAULT` for what a
     JavaScript module exports by default. A `local` of `EVERY` takes over all names, as in
     `from m import *`. Without a module, the file exports its own `original` as `local`.
+    `scope` is the function that contains the import, if any.
     """
 
     local: str
     module: str
     original: str
+    scope: str = ""
 
 
 WHOLE = ""
@@ -287,29 +289,62 @@ def _exports(language: str, root: Node) -> list[Binding]:
         return []
     found = []
     for node in root.named_children:
-        exported = None
         if node.type == "export_statement" and node.child_by_field_name("source") is None:
             if any(c.type == "default" for c in node.children):
-                exported = node.child_by_field_name("declaration") or node.child_by_field_name(
-                    "value"
-                )
+                exported = node.child_by_field_name("declaration")
+                found += _exported_as(DEFAULT, exported or node.child_by_field_name("value"))
             for item in _descendants(node, "export_specifier"):
                 name, alias = _specifier(item)
-                if name != alias:
-                    found.append(Binding(alias, "", name))
-        elif node.type == "expression_statement" and node.named_children:
-            assignment = node.named_children[0]
-            if node_text(assignment.child_by_field_name("left")) == "module.exports":
-                exported = assignment.child_by_field_name("right")
-                if module := _required(exported):
-                    found.append(Binding(DEFAULT, module, DEFAULT))
-                    found.append(Binding(EVERY, module, EVERY))
-        if exported is not None:
-            named = (
-                exported if exported.type == "identifier" else exported.child_by_field_name("name")
-            )
-            if named is not None:
-                found.append(Binding(DEFAULT, "", node_text(named)))
+                found.append(Binding(alias, "", name))
+        elif node.type in {"expression_statement", "variable_declaration", "lexical_declaration"}:
+            for child in node.named_children:
+                found += _assigned_exports(child)
+    return [binding for binding in found if binding.local != binding.original or binding.module]
+
+
+def _assigned_exports(node: Node) -> list[Binding]:
+    """`module.exports = {...}` and `exports.sum = total`, also as part of a longer chain."""
+    found = []
+    value: Node | None = node
+    while value is not None:
+        if value.type == "variable_declarator":
+            value = value.child_by_field_name("value")
+            continue
+        if value.type != "assignment_expression":
+            break
+        target = node_text(value.child_by_field_name("left"))
+        value = value.child_by_field_name("right")
+        last = value
+        while last is not None and last.type == "assignment_expression":
+            last = last.child_by_field_name("right")
+        holder, _, name = target.rpartition(".")
+        if target == "module.exports":
+            found += _exported_as(DEFAULT, last)
+        elif holder in {"exports", "module.exports"}:
+            found += _exported_as(name, last)
+    return found
+
+
+def _exported_as(name: str, value: Node | None) -> list[Binding]:
+    if value is None:
+        return []
+    if module := _required(value):
+        whole = [Binding(EVERY, module, EVERY)] if name == DEFAULT else []
+        return [Binding(name, module, DEFAULT), *whole]
+    if value.type == "identifier":
+        return [Binding(name, "", node_text(value))]
+    found = []
+    if name == DEFAULT and value.type == "object":
+        for item in value.named_children:
+            if item.type == "pair":
+                key = node_text(item.child_by_field_name("key")).strip("\"'")
+                member = item.child_by_field_name("value")
+                if member is not None and (member.type == "identifier" or _required(member)):
+                    found += _exported_as(key, member)
+            elif item.type == "spread_element" and (module := _required(item.named_children[0])):
+                found.append(Binding(EVERY, module, EVERY))
+    elif value.type != "object" and (own := value.child_by_field_name("name")):
+        found.append(Binding(name, "", node_text(own)))
     return found
 
 
@@ -377,6 +412,11 @@ def _member_access(language: str, node: Node) -> tuple[Node, Node | None, str] |
     if node.type == "literal_element" and node.named_children:  # `Cart{Total: 1}` in Go
         key = node.named_children[0]
         return (key, None, MEMBER) if key.type == "identifier" else None
+    if node.type == "method_reference":  # `Item::total` in Java
+        if node.named_child_count < 2:
+            return None
+        owner, method = node.named_children[0], node.named_children[-1]
+        return (method, None, OWN) if node_text(owner) in SELF else (method, owner, MEMBER)
     if node.type not in MEMBERS:
         return None
     holder, member = (node.child_by_field_name(field) for field in MEMBERS[node.type])
@@ -390,17 +430,18 @@ def _member_access(language: str, node: Node) -> tuple[Node, Node | None, str] |
 
 
 def _dotted(node: Node | None) -> tuple[str, Node] | None:
-    """(`a.Cart`, node of `a`) for `a.Cart`, `a.Cart()` and `new a.Cart()`."""
+    """(`a.Cart`, node of `a`) for `a.Cart`, and `a.Cart()` for that and `new a.Cart()`."""
     if node is None:
         return None
     if node.type == "parenthesized_expression" and node.named_child_count == 1:
         return _dotted(node.named_children[0])
     if node.type in CALLS and node.type != "method_invocation":
-        return _dotted(
+        made = _dotted(
             node.child_by_field_name("function")
             or node.child_by_field_name("constructor")
             or node.child_by_field_name("type")
         )
+        return (f"{made[0]}()", made[1]) if made else None
     if node.type in {"identifier", "type_identifier", "package_identifier"}:
         return node_text(node), node
     if node.type in MEMBERS and node.type != "method_invocation":
@@ -473,7 +514,7 @@ def extract(
             block = (body.start_byte, node.end_byte)  # default values are evaluated outside
         imported, introduced = _imports_at(language, node)
         imports.extend(i for i in imported if i.module)
-        bindings.extend(introduced)
+        bindings.extend(replace(binding, scope=scope) for binding in introduced)
         if (
             in_import
             or node.type in IMPORTS
@@ -501,7 +542,9 @@ def extract(
                         in_file.append((node_text(bound), begin, end))
             if access := _member_access(language, node):
                 members[access[0].id] = access[1:]
-            if field := LABELS.get(node.type):
+            if (field := LABELS.get(node.type)) and not (
+                node.type == "pair" and language == "python"  # `{total: 1}` looks `total` up
+            ):
                 not_uses.update(label.id for label in node.children_by_field_name(field))
             elif node.type == "jsx_attribute":
                 not_uses.add(node.named_children[0].id)
@@ -516,7 +559,9 @@ def extract(
         )
     # `run = traced(run)` and `try: from x import y; except ImportError: y = None` keep their
     # meaning; any other variable of the file hides what other files define.
-    known = {s.qualname for _, s in definitions} | {b.local for b in bindings if b.module}
+    known = {s.qualname for _, s in definitions} | {
+        b.local for b in bindings if b.module and not b.scope
+    }
     for variable, begin, end in in_file:
         if variable not in known:
             variables.add("", variable, begin, end)
