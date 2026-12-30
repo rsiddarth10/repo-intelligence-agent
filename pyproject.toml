@@ -33,7 +33,7 @@ packages = ["src/repointel"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q --strict-markers"
+addopts = "-q --strict-markers --dist loadgroup"
 markers = ["live: needs the network or a downloaded model; run with -m live"]
 
 [tool.ruff]

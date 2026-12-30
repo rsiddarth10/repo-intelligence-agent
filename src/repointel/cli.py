@@ -4,18 +4,21 @@ import sqlite3
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
+from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
 
 import typer
 
 from repointel import __version__
+from repointel.agent import Agent, connect, explain_api_error
 from repointel.chunking import chunk_file
 from repointel.discover import DiscoveryError, source_files
 from repointel.embedding import Embedder, LocalEmbedder, ModelUnavailable
 from repointel.graph import Graph
 from repointel.index import Index, IndexUpdate, default_index_path
 from repointel.search import search as run_search
+from repointel.tools import CodeTools
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
 
@@ -172,3 +175,45 @@ def refs(
             note = " of " + " or ".join(f"{d.qualname} at {d.path}:{d.start}" for d in r.targets)
         where = f" in {r.scope}" if r.scope else ""
         typer.echo(f"  {r.path}:{r.line} {'call' if r.is_call else 'use'}{where}{note}")
+
+
+class Effort(StrEnum):
+    low = "low"
+    medium = "medium"
+    high = "high"
+    xhigh = "xhigh"
+
+
+EffortOption = Annotated[Effort, typer.Option(help="How much Claude thinks. Higher costs more.")]
+
+
+@contextmanager
+def _claude_errors() -> Iterator[None]:
+    """Turn errors the user can act on into a short message."""
+    try:
+        yield
+    except Exception as error:
+        message = explain_api_error(error)
+        if message is None:
+            raise
+        raise _fail(message) from error
+
+
+def _step(step: str) -> None:
+    typer.echo(f"  {step[:200]}", err=True)
+
+
+@app.command()
+def ask(
+    path: RepoPath,
+    question: Annotated[str, typer.Argument(help="A question about the code.")],
+    effort: EffortOption = Effort.medium,
+    no_vectors: NoVectors = False,
+) -> None:
+    """Answer a question about the code. Sends the excerpts it reads to the Claude API."""
+    with _open_index(path, no_vectors) as (opened, embedder, _), _claude_errors():
+        tools = CodeTools(opened, embedder)
+        agent = Agent(connect(), tools, effort=effort, on_step=_step)
+        typer.echo(agent.ask(question))
+        used = agent.usage
+        typer.echo(f"{used.input_tokens} tokens in, {used.output_tokens} out", err=True)
