@@ -1,55 +1,60 @@
 Verdict: FAIL
-Fingerprint: be62ff7e764ebaac
+Fingerprint: 15d58388922791d9
 
 ## Criteria
-All tests are in `tests/test_graph.py`. Every item under Must fix was reproduced by indexing the files shown.
+Tests are in `tests/test_graph.py`. All unit tests and the live test pass. Every item under Must fix was reproduced by indexing the files shown.
 
-- F003-AC1: not met. The tests assert exact targets and externals for each language and would catch breakage of what they cover, but items 1-4 fail.
-- F003-AC2: met. Exact distances are asserted through a three-file cycle, and the command output is checked.
-- F003-AC3: not met. The tests are real, but uses are missed or invented (items 8-14).
-- F003-AC4: not met. Tests only cover namesakes in different, imported files and not the cases in items 5-7.
-- F003-AC5: met. The test adds the missing file and deletes the importer on one open index; every update resolves all imports again.
-- F003-AC6: met. Exit code 1 and the name in stderr are asserted. Also checked by hand with empty, folder, `../x` and `Cart.` arguments.
+- F003-AC1: not met. The tests assert exact targets and externals for each language, but items 1 and 2 fail.
+- F003-AC2: met. Exact distances through a three-file cycle and the command output are asserted.
+- F003-AC3: not met. The tests are real, but items 3, 4 and 5 fail.
+- F003-AC4: not met. The tests cover methods and functions sharing a name, but not names imported from elsewhere, module-qualified names, or methods a class inherits (items 6-11).
+- F003-AC5: met. The test adds the missing file and deletes the importer on one open index.
+- F003-AC6: met. Exit code 1 and the name in stderr are asserted. Empty and `../x` arguments to `deps` also fail cleanly.
 
-The race fix in `search.py`/`index.py` is correct, and its test re-indexes during a search, which would raise `TypeError` without the fix.
+## Earlier must-fix items
+All 14 are fixed for the inputs they gave, checked through the new tests or by indexing them again. Items 3, 4 and 6-11 below are other inputs in the same areas.
+
+The spec revision hides none of the defects below: the revised AC3 and AC4 are stricter than before, and none of these cases is in Out of scope. Leaving out re-exports through ordinary files is a real limitation but a safe one, because those uses are still shown as name matches.
 
 ## Must fix
 
-Import resolution (`src/repointel/graph.py`)
+Imports
 
-1. `graph.py:76` (`_javascript`): imports of the repository root folder are external. `index.js` plus `test/a.js` containing `require('..')` gives `.. (external)`. The same happens for `require('../')`, and for `require('.')` or `require('./')` in a root file. `normpath` returns `.`, so the candidate is `./index.js`, which never matches a stored path.
-2. `graph.py:55-58` (`_python`): inside a package, a standard library import resolves to a sibling of the same name. `pkg/__init__.py`, `pkg/logging.py`, `pkg/b.py` containing `import logging` gives `pkg/b.py` -> `pkg/logging.py`. Python 3 never does this for a file imported as part of a package. On the real click package, `import types` in `core.py`, `utils.py` and others links to `click/types.py`; huggingface_hub links `dataclasses` to its own `dataclasses.py`. This also makes the dependents wrong.
-3. `references.py:119` (`_imports_at`): TypeScript `import a = require('./a');` is not recorded at all, neither as a file nor as external.
-4. `graph.py:96` (`_java`): a wildcard import of a class's nested classes is external. `com/x/A.java` with a nested class, and `import com.x.A.*;` elsewhere, gives `com.x.A (external)`.
+1. `references.py:171` (`_imports_at`): a dynamic import with a webpack comment is not recorded at all, neither as a file nor as external. `a.js`: `const A = () => import(/* webpackChunkName: "b" */ './b');` with `b.js` present. `deps a.js` is empty and `deps b.js` shows no user. The comment counts as an argument.
+2. `graph.py:12` (`JS_SUFFIXES`): `.d.ts` is tried before `.js`, also for JavaScript importers. `b.js`, `b.d.ts` and `a.js` with `require('./b')`: `a.js` is linked to `b.d.ts`, and `deps b.js` says nothing uses it.
 
-Linking uses to definitions (`src/repointel/graph.py:218`, `references`)
+Uses
 
-5. Links are decided by file, not by symbol, so namesakes in one file are all reported as certain. `m.py`: `class A` and `class B`, each with `save`; `u.py`: `from m import B` then `B().save()`. `refs A.save` lists `u.py:2` as a linked call. With `self.save()` in both classes, `refs A.save` also lists the call in `B.y` as linked. In click, `refs Command.invoke` lists the `self.invoke` of `Context.forward` as linked. Ambiguous uses should be marked as matched by name only, as already happens when both files are imported.
-6. A definition in the same file hides the imported one completely.
-   - `base.py`: `class Base` with `save`; `sub.py`: `from base import Base`, `class Sub(Base)` whose `save` calls `super().save()`, and `def go(): Base().save()`. `refs Base.save` lists nothing. `refs Sub.save` lists both calls as linked.
-   - Go and Java have the same problem with the current package, which is visible without an import. `a/x.go` defines `S.Save`; `a/y.go` imports package `b` (which has `T.Save`) and calls `s.Save()` on an `S`. `refs S.Save` lists nothing and `refs T.Save` lists the call as linked. Java: `p/M.java` imports `q.B` and calls `new A().save()` with `A` in package `p`; same result.
-7. The output never says which definition a use is linked to. `a.py` and `b.py` each define `run`; `ua.py` imports it from `a`, `ub.py` from `b`. `refs run` prints both definitions and then both calls without a distinction, and no other query separates top-level namesakes. AC4 requires the link to a definition to be visible.
+3. `references.py:370` (`extract`): variables outside a named function are listed as uses.
+   - `lib.py`: `def total()` and `def other()`; `m.py`: `from lib import other`, `total = other()`, `print(total)`, `def f(): return total`. `refs total` lists lines 2, 3 and the use in `f`, all linked to `lib.py`. The same happens with `const total = ...` at the top of a JavaScript file and `var Total = 1` in Go, as name matches.
+   - `describe('x', function () { var total = 1; use(total); });` lists both, because `var` resets the block to the whole file.
+   - Go `const total = 1` inside a function is listed and linked, because `const_spec` is not in `BINDINGS`.
+4. `references.py:294` (`_member_access`): Java field accesses are listed as uses of a method of the same name. `class B { private String name; B name(String name) { this.name = name; return this; } }`: `refs name` lists line `this.name = name` as a linked use. The same goes for `int total() { return this.total; }` and `o.total`. In Java, a method is only reached by a call or `::`.
+5. `graph.py:240-262`: a rename in a re-export is not followed, and the use disappears. `pkg/__init__.py`: `from .core import run as start`; `m.py`: `from pkg import start`, `start()`. `refs run` lists nothing. The same with `export { draw as paint } from './d'` in `ui/index.ts` and `paint()` in a file importing it from `./ui`.
 
-Uses that are missed (`src/repointel/references.py`, `extract`)
+Links
 
-8. Names bound in a class body are treated as local variables of its methods. `from lib import total`, then `class R:` with `total = 0` (or a dataclass field `total: int`) and a method calling `total()`: the call is not listed. Also missed: `total = total()` in the class body.
-9. A name taken from a `require` or `import()` inside a function counts as an unrelated local variable. `function f() { const { total } = require('./lib'); return total(); }` lists no use in that file; the same with `await import('./lib.js')`.
-10. Renamed imports other than `import { a as b }` are not followed. `const { total: t } = require('./lib'); t();` misses the call. So does `import paint from './d'; paint();` where `d.ts` has `export default function draw() {}`.
-11. Go: `total := total()` drops the call, although the right side refers to the function. A `total := 2` inside an `if` block also drops a later `total()` outside that block.
-12. JavaScript private methods: `class A { #total() {} f() { this.#total(); } }` gives a definition for `refs "#total"` but no use. `private_property_identifier` is missing from `IDENTIFIERS`.
-
-Uses that are wrong (`src/repointel/references.py`)
-
-13. Calls are misclassified. Java `new Outer.Inner()` is a call of `Outer` and a plain use of `Inner`, the reverse of the truth. Go `Map[int](1)` is a plain use, while `Map(1)` is a call.
-14. Variables, labels and declarations that share a name are listed as uses, and as linked when the definition is visible. Each was tested with a function `total` (`Total` in Go) in the index:
-    - Java: `for (int total : xs) g(total);`, `total -> total + 1`, `(total, b) -> total + 1`, `catch (Exception total)`, `try (R total = o())`. Both the variable and its uses are listed.
-    - JavaScript: `function f({ total = 1 }) { return total; }`, `function g({ a: total }) { return total; }`, `catch (total) { log(total) }`.
-    - Go: the struct field `Total int` and the key in `C{Total: 1}`.
-    - TypeScript: `interface C { total: number }`, `type T = { total: string }`, the class field `total = 1`, and the enum member `total`.
+6. `graph.py:305` (`_candidates`, bare names): a bare name is linked to any imported file that defines it, whatever the import says.
+   - `util.py` defines `join`, `open` and `x`; `m.py`: `from os.path import join`, `from util import x`, `join()`, `open('f')`. Both calls are reported as certain calls of `util.py`. The same in JavaScript with `import { join } from 'path'`.
+   - `a.py` and `b.py` both define `run`; `m.py`: `from a import run`, `from b import other`, `run()`. It can only mean `a.run`, but it is given both.
+7. `graph.py:312-315` (`_candidates`, `x.name`): the module in front of the name is ignored.
+   - Go: `a/a.go` defines `New`; `main.go` imports `m/a` and `errors`, and calls `a.New()` and `errors.New("x")`. Both are reported as certain calls of `a.New`. The same with `strings.Join`.
+   - Go or Python: with `a` and `b` both imported and both defining `New` or `run`, `a.New()` and `b.New()` are each given both definitions. Each can only mean one. The same with `import * as lib from './lib'`.
+   - JavaScript: `export function keys() {}` and `Object.keys({})` in one file gives a linked call of `keys`.
+   - Real code: in click, `refs Context.exit` lists `core.py:1649`, which is `sys.exit(rv)`. 45 linked uses in click have an external module in front of the name.
+8. `graph.py:299-315` (`_candidates`, own members): when a class doesn't define the member itself, the use is linked to unrelated code as certain.
+   - `from threading import Thread`, `class Server` with `start`, `class W(Thread)` whose `go` calls `self.start()`: a linked call of `Server.start`. With a function `def start()` instead of `Server`, it is linked to that function.
+   - `a.py`: `class U` with a method `name`; `m.py` imports `a`, and its `class P` does `self.name = name`: a linked use of `U.name`.
+   - Java: `A.close` in a package, and `class B extends ext.Base` in the same package calling `close()`: a linked call of `A.close`.
+9. `references.py:403`: a renamed import used inside a function with the original name is linked to that function. `m.py`: `from lib import total as _total`, `def total(): return _total()`. The call is linked to `m.py`, so `refs` never shows that `lib.total` is used. The same with `import { get as _get }` in JavaScript.
+10. `graph.py:299-304`: a JavaScript object method hides an import of the same name. `import { save } from './api'; export default { methods: { save() { return save(); } } };` links the call to the object method, and not to `api.js`. A bare name never means an object's method, as is already handled for classes.
+11. `graph.py:233` and `cli.py:170`: an ambiguous use is not marked when the short name is asked for. `a.py`: `class A` with `save`; `b.py`: `class B` with `save`; `u.py` imports both and calls `x.save()`. `refs save` prints `call in f of A.save at a.py:2 or B.save at b.py:2`, without "name match only"; `refs A.save` does mark it. AC4 asks for the mark whenever more than one definition is possible. In click, 201 of 1,462 linked uses have several targets (some are overloads of one function, which are fine).
 
 ## Notes
-- A relative import whose file is missing, not indexed (`./x.css`) or the file itself (`from .live import Live` in rich's `live.py`) is shown as `(external)`. "not found" would be more accurate.
-- Re-exports are only followed through `index` and `__init__` files. `export * from './draw'` in `api.ts` leaves users of `api` as name matches only.
-- Module-level variables are not tracked, so `[deco for deco in x]` at the top of a file that defines `deco` is a linked use.
-- Java `super()` and `this()` constructor calls are not listed as uses.
-- On click, rich and huggingface_hub, all 9,883 attribute calls that Python's own parser finds were extracted with the right line and marked as calls. Indexing 294 files took 5 seconds.
+- `d.get(1)` on a plain parameter, in a file whose class `S` has `get`, is shown as a certain call of `S.get`. The receiver is unknown, so "name match only" would be more honest and fits the Out of scope text. The existing test expects a link for `A().save()`, where the receiver is known.
+- Python `match` captures (`case [total, 1]`) and Go `case total := <-ch` are listed as uses.
+- `<Card>` and `</Card>` on different lines are listed as two uses.
+- `` import(`./b`) `` with a plain template string is not recorded.
+- Java and Go files of one package use each other without an import, so `deps` doesn't show that relation.
+- `refs` reads all links for each query; one query is fast enough on the packages tried.
+- Real packages: the resolved imports of click, requests, rich, huggingface_hub and fsspec (366 files) match an independent check with Python's own parser exactly.
