@@ -1,5 +1,10 @@
 {
   "title": "Evidence-backed answers",
   "status": "building",
-  "approvedSpec": "b020c4e7aacfc348"
+  "approvedSpec": "b020c4e7aacfc348",
+  "check": {
+    "passed": true,
+    "fingerprint": "4d6a860e27e03c0d",
+    "at": "2026-12-30T10:11:21.152Z"
+  }
 }

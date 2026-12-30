@@ -62,6 +62,16 @@ def test_F005_AC1_only_lines_that_exist_and_were_shown_count(code, citation, pro
         ("(tax.py:4-5).", ["tax.py:4-5"]),
         ("**tax.py:1**, [tax.py:4]", ["tax.py:1", "tax.py:4"]),
         ("`tax.py:1, 4-5`", ["tax.py:1", "tax.py:4-5"]),
+        ("tax.py:4-5: computes VAT", ["tax.py:4-5"]),
+        ("tax.py:4:9", ["tax.py:4"]),
+        ("tax.py:1, 4-5.", ["tax.py:1", "tax.py:4-5"]),
+        ("tax.py:1 and 4-5", ["tax.py:1", "tax.py:4-5"]),
+        ("(tax.py:1, 4)", ["tax.py:1", "tax.py:4"]),
+        ("tax.py:4, 9 times", ["tax.py:4"]),
+        ("`tax.py:1; tax.py:4`", ["tax.py:1", "tax.py:4"]),
+        ("`tax.py`:4-5", ["tax.py:4-5"]),
+        ("[tax.py](tax.py#L4-L5)", ["tax.py:4-5"]),
+        ("https://example.com/x/tax.py#L99 and tax.py:1", ["tax.py:1"]),
         ("`tax.py:L4-L5`", ["tax.py:4-5"]),
         ("`tax.py:4\u20135`", ["tax.py:4-5"]),
     ],
@@ -70,6 +80,83 @@ def test_F005_AC1_other_ways_to_write_a_citation(code, written, expected):
     code.run("read_file", {"path": "tax.py", "start": 1, "end": 5})
     checked = check(f"See {written}", code)
     assert (cited(checked), checked.problems) == (expected, [])
+
+
+PATHS = [
+    "app/[id]/page.tsx",
+    "app/(shop)/a.tsx",
+    "r/+page.ts",
+    "@x/a.ts",
+    "$lib/u.ts",
+    "my notes.md",
+]
+
+
+@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize("form", ["`{}:1-2`", "see {}:1-2.", "- {}:1-2: text", "({}:1-2)"])
+def test_F005_AC1_paths_with_unusual_characters(write, path, form):
+    with Index(write({path: "one\ntwo\n"})) as index:
+        index.update()
+        code = CodeTools(index)
+        code.run("read_file", {"path": path, "start": 1, "end": 2})
+        checked = check(form.format(path), code)
+        assert (cited(checked), checked.problems) == ([f"{path}:1-2"], [])
+
+
+@pytest.mark.parametrize(
+    ("written", "problems"),
+    [
+        ("- tax.py:4-99: VAT", ["tax.py:4-99: the file has"]),
+        ("tax.py:4-5, 80-99.", ["tax.py:80-99: the file has"]),
+        ("`tax.py:4, a/b.py:99`", ["a/b.py:99: there is no"]),
+        ("[x](gone.py:3)", ["gone.py:3: there is no"]),
+        ("app/[id]/gone.ts:3", ["app/[id]/gone.ts:3: there is no"]),
+        ("gone.rb:3, `Dockerfile:4`", ["gone.rb:3: there is no", "Dockerfile:4: there is no"]),
+        ("x/tax.py:1", ["x/tax.py:1: there is no"]),
+    ],
+)
+def test_F005_AC1_wrong_citations_are_never_overlooked(code, written, problems):
+    code.run("read_file", {"path": "tax.py", "start": 1, "end": 5})
+    found = check(written, code).problems
+    assert len(found) == len(problems)
+    assert all(f.startswith(p) for f, p in zip(found, problems, strict=True))
+
+
+def test_F005_AC1_a_range_that_was_shown_in_part_does_not_count(code):
+    code.run("read_file", {"path": "tax.py", "start": 1, "end": 4})
+    assert "not all looked at" in check("tax.py:4-5", code).problems[0]
+    code.run("find_text", {"text": "amount * rate"})
+    assert cited(check("tax.py:4-5", code)) == ["tax.py:4-5"]
+
+
+def test_F005_AC1_lines_that_changed_since_do_not_count(code, write):
+    code.run("read_file", {"path": "tax.py", "start": 1, "end": 5})
+    write({"tax.py": "RATE = 1.2\n\n\ndef vat(amount):\n    return 0\n"})
+    checked = check("tax.py:1, tax.py:4-5", code)
+    assert cited(checked) == ["tax.py:1"]
+    assert checked.problems == ["tax.py:4-5: the file changed after these lines were looked at"]
+
+
+def test_F005_AC3_cut_lines_are_shown_as_claude_saw_them(write):
+    with Index(write({"a.js": f"x = '{'y' * 900}'\n"})) as index:
+        index.update()
+        code = CodeTools(index)
+        code.run("read_file", {"path": "a.js", "start": 1, "end": 1})
+        [evidence] = check("a.js:1", code).evidence
+        assert evidence.code.endswith("more characters not shown]")
+
+
+def test_F005_AC2_right_and_wrong_citations_together_are_sent_back(code, claude):
+    claude.then(READ).then(text("`tax.py:1` and `gone.py:3`")).then(text("`tax.py:1`"))
+    checked = answer(Agent(claude.client, code), "Rate?")
+    assert (cited(checked), checked.problems) == (["tax.py:1"], [])
+    assert len(claude.requests) == 3
+
+
+def test_F005_AC2_first_answer_survives_a_failed_correction(code, claude):
+    claude.then(text("`gone.py:3`")).then(text(""), stop="refusal")
+    checked = answer(Agent(claude.client, code), "Rate?")
+    assert (checked.text, len(checked.problems)) == ("`gone.py:3`", 1)
 
 
 def test_F005_AC2_verified_answer_is_not_sent_back(code, claude):
@@ -133,9 +220,15 @@ def test_F005_AC5_json_output(ask, claude):
     }
 
 
+def test_F005_AC5_json_lists_problems(ask, claude):
+    claude.then(text("`gone.py:3`")).then(text("`gone.py:3`"))
+    report = json.loads(ask("--json").stdout)
+    assert report["problems"] == ["gone.py:3: there is no such file in the index"]
+
+
 @pytest.mark.parametrize("lookalike", [
         "`localhost:8080`", "`12:30`", "at 12:30", "`a: 1`", "`api.example.com:443`",
-        "`redis/redis:7`", "http://example.com:80/a.py", "`tax.py: 1`", "C:/tax.py:x",
+        "`redis/redis:7`", "http://example.com:80/a.py", "`tax.py: 1`", "C:/tax.py:x", "Node.js:18",
     ],
 )  # fmt: skip
 def test_F005_AC6_lookalikes_are_not_citations(code, lookalike):

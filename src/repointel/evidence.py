@@ -4,15 +4,25 @@ import re
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
-from repointel.agent import Agent
+from repointel.agent import Agent, AgentError
 from repointel.parsing import LANGUAGE_BY_SUFFIX
-from repointel.tools import CodeTools, ToolError
+from repointel.tools import CodeTools, ToolError, visible
 
-_LINES = r"L?\d+(?:[-\u2013]L?\d+)?"
-# `path:4-9`, also with several places as in `path:4-9, 12`.
-_QUOTED = re.compile(rf"`([^`\n:]+):({_LINES}(?:, ?{_LINES})*)`")
-_PLAIN = re.compile(rf"(?<![\w`/.:-])([\w./-]+):({_LINES})(?![\w`:])")
-_FILE_TYPES = {*LANGUAGE_BY_SUFFIX, ".md", ".json", ".toml", ".yaml", ".yml", ".html", ".css"}
+_RANGE = r"L?\d++(?:[-\u2013]L?\d++)?+(?!\w)"
+# In running text a further number counts only as a range or at the end of a phrase, so that
+# `a.py:4, 5 times` cites one line.
+_FURTHER = (
+    r"(?:,? and |[,;&] ?)(?:L?\d++[-\u2013]L?\d++(?!\w)|L?\d++(?=[`),.;\]]|\s*$))(?![\w/]|\.\w)"
+)
+_PLACES = re.compile(rf"`?(?::|#(?=L))({_RANGE}(?:{_FURTHER})*)", re.MULTILINE)
+_NUMBERS = re.compile(r"(\d+)(?:[-\u2013]L?(\d+))?")
+_FILE_TYPES = {
+    *LANGUAGE_BY_SUFFIX, ".md", ".txt", ".json", ".toml", ".yaml", ".yml", ".xml", ".ini", ".cfg",
+    ".html", ".css", ".scss", ".vue", ".svelte", ".sh", ".sql", ".rb", ".rs", ".php", ".cs", ".c",
+    ".h", ".cc", ".cpp", ".hpp", ".kt", ".swift", ".scala",
+}  # fmt: skip
+_FILE_NAMES = {"dockerfile", "makefile", ".env", ".gitignore"}
+_PRODUCTS = {"node.js", "next.js", "vue.js"}  # as in `Node.js:18`
 
 RETRY = """\
 Some of your evidence could not be verified:
@@ -50,18 +60,39 @@ class CheckedAnswer:
 
 def citations(text: str, tools: CodeTools) -> list[Citation]:
     """Each distinct citation, in order of appearance."""
-    files = [PurePosixPath(p) for (p,) in tools.index.db.execute("SELECT path FROM files")]
-    types = _FILE_TYPES | {file.suffix.lower() for file in files if file.suffix}
+    files = {path for (path,) in tools.index.db.execute("SELECT path FROM files")}
+    types = _FILE_TYPES | {PurePosixPath(path).suffix.lower() for path in files} - {""}
     found = []
-    quoted, plain = _QUOTED.finditer(text), _PLAIN.finditer(text)
-    for match in sorted([*quoted, *plain], key=lambda m: m.start()):
-        path = match[1].strip().removeprefix("./")
-        # `example.com:443` and `redis:7` only look like files.
-        if tools.graph.has_file(path) or PurePosixPath(path).suffix.lower() in types:
-            for place in match[2].replace("L", "").split(","):
-                start, _, end = place.strip().replace("\u2013", "-").partition("-")
+    for match in _PLACES.finditer(text):
+        path = _path_before(text[: match.start()].rpartition("\n")[2], files, types)
+        if path:
+            for start, end in _NUMBERS.findall(match[1]):
                 found.append(Citation(path, int(start), int(end or start)))
     return list(dict.fromkeys(found))
+
+
+def _path_before(text: str, files: set[str], types: set[str]) -> str:
+    """The path that a text ends with, or nothing for `example.com`, `redis` or `12`."""
+    text = text.replace("\\", "/")
+    # Names can contain spaces and brackets, so look for files that exist first.
+    for start in range(max(0, len(text) - 400), len(text)):
+        if start and re.match(r"[\w./-]", text[start - 1]):
+            continue
+        if (path := text[start:].removeprefix("./")) in files:
+            return path
+    last = re.split(r"[\s`\"'<>|,;]", text)[-1].lstrip("*").removeprefix("./")
+    opened = []  # the bracket in `(gone.py` is not part of the name, those in `[id]/a.ts` are
+    for i, character in enumerate(last):
+        if character in "([{":
+            opened.append(i)
+        elif character in ")]}" and opened:
+            opened.pop()
+    if opened:
+        last = last[opened[-1] + 1 :]
+    name = PurePosixPath(last)
+    if "://" in last or last.lower() in _PRODUCTS:
+        return ""
+    return last if name.suffix.lower() in types or name.name.lower() in _FILE_NAMES else ""
 
 
 def check(text: str, tools: CodeTools) -> CheckedAnswer:
@@ -73,13 +104,16 @@ def check(text: str, tools: CodeTools) -> CheckedAnswer:
         except ToolError:
             problems.append(f"{citation}: there is no such file in the index")
             continue
+        shown = tools.shown[citation.path]
         wanted = range(citation.start, citation.end + 1)
         if not 1 <= citation.start <= citation.end <= len(lines):
             problems.append(f"{citation}: the file has lines 1-{len(lines)}")
-        elif not tools.shown[citation.path].issuperset(wanted):
+        elif not shown.keys() >= set(wanted):
             problems.append(f"{citation}: these lines were not all looked at")
+        elif any(shown[number] != visible(lines[number - 1]) for number in wanted):
+            problems.append(f"{citation}: the file changed after these lines were looked at")
         else:
-            code = "\n".join(lines[citation.start - 1 : citation.end])
+            code = "\n".join(visible(line) for line in lines[citation.start - 1 : citation.end])
             evidence.append(Evidence(citation, code))
     if not cited:
         problems.append("the answer cites no code")
@@ -93,4 +127,8 @@ def answer(agent: Agent, prompt: str) -> CheckedAnswer:
         return checked
     agent.on_step("checking evidence again")
     listed = "\n".join(f"- {problem}" for problem in checked.problems)
-    return check(agent.ask(RETRY.format(problems=listed)), agent.tools)
+    try:
+        return check(agent.ask(RETRY.format(problems=listed)), agent.tools)
+    except AgentError as error:
+        agent.on_step(f"no corrected answer: {error}")
+        return checked  # with its problems marked
