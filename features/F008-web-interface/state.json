@@ -1,6 +1,6 @@
 {
   "title": "Web interface",
-  "status": "building",
+  "status": "ready",
   "approvedSpec": "02e59f11eb610902",
   "check": {
     "passed": true,
