@@ -1,10 +1,10 @@
 {
   "title": "Dependency graph",
-  "status": "building",
+  "status": "ready",
   "approvedSpec": "82434170e037ee78",
   "check": {
     "passed": true,
-    "fingerprint": "525cee1b4ce1025b",
-    "at": "2026-12-30T09:32:41.818Z"
+    "fingerprint": "6290cb5cca981f2c",
+    "at": "2026-12-30T09:42:15.925Z"
   }
 }
