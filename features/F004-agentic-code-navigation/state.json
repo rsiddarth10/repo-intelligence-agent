@@ -1,10 +1,10 @@
 {
   "title": "Agentic code navigation",
-  "status": "building",
+  "status": "ready",
   "approvedSpec": "4f8387d45214b72a",
   "check": {
     "passed": true,
-    "fingerprint": "caaeba28b65b422d",
-    "at": "2026-12-30T10:03:22.980Z"
+    "fingerprint": "6fd8cd315163b1e2",
+    "at": "2026-12-30T10:08:38.323Z"
   }
 }
