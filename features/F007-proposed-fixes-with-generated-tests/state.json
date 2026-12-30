@@ -1,10 +1,10 @@
 {
   "title": "Proposed fixes with generated tests",
-  "status": "building",
+  "status": "ready",
   "approvedSpec": "27c56a188d25130b",
   "check": {
     "passed": true,
-    "fingerprint": "3c2b9a739d5ac0fc",
-    "at": "2026-12-30T16:47:41.898Z"
+    "fingerprint": "3986b4507caf5407",
+    "at": "2026-12-30T16:56:35.840Z"
   }
 }
