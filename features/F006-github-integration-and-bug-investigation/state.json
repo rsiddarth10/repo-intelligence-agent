@@ -1,10 +1,10 @@
 {
   "title": "GitHub integration and bug investigation",
-  "status": "building",
+  "status": "ready",
   "approvedSpec": "42d403a7b27a978f",
   "check": {
     "passed": true,
-    "fingerprint": "4247f7b43e4313ca",
-    "at": "2026-12-30T15:51:13.369Z"
+    "fingerprint": "503e220f99652704",
+    "at": "2026-12-30T16:00:07.596Z"
   }
 }
