@@ -124,7 +124,9 @@ class CodeTools:
         source = read_source(self.index.root, path) if self.graph.has_file(path) else None
         if source is None:
             raise ToolError(f"{path} is not an indexed file. Use list_files to see what exists.")
-        return split_lines(source)
+        lines = split_lines(source)
+        # What follows the last line break is not a line.
+        return lines[:-1] if len(lines) > 1 and not lines[-1] else lines
 
     def _numbered(self, path: str, start: int, lines: list[str]) -> str:
         self.shown[path].update(range(start, start + len(lines)))

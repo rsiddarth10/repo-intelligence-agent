@@ -33,7 +33,7 @@ def test_F004_AC1_every_tool_returns_located_code(code):
         "tax.py:5\treturn amount * RATE",
     ]
     assert code.run("read_file", {"path": "tax.py", "start": 4, "end": 4}) == (
-        "tax.py:4-4\n4\tdef vat(amount):\n[the file continues to line 6]"
+        "tax.py:4-4\n4\tdef vat(amount):\n[the file continues to line 5]"
     )
     assert code.run("find_symbol", {"symbol": "vat"}) == (
         "Defined:\ntax.py:4-5 function vat\nUsed:\ncart.py:5 call in total"
@@ -211,7 +211,7 @@ def test_F004_AC7_large_results_are_shortened(write, monkeypatch):
         code = CodeTools(index)
         read = code.run("read_file", {"path": "big.py", "start": 1, "end": 9999})
         assert read.startswith("big.py:1-400\n")
-        assert "[the file continues to line 602]" in read
+        assert "[the file continues to line 601]" in read
         assert "[597 more matches not shown]" in code.run("find_text", {"text": "needle"})
         assert "more lines; use read_file]" in code.run("search_code", {"query": "needle1"})
 

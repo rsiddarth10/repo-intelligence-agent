@@ -1,0 +1,142 @@
+import json
+
+import pytest
+from typer.testing import CliRunner
+
+from conftest import call, text
+from repointel import cli
+from repointel.agent import Agent
+from repointel.evidence import answer, check
+from repointel.index import Index
+from repointel.tools import CodeTools
+
+FILES = {
+    "tax.py": "RATE = 1.2\n\n\ndef vat(amount):\n    return amount * RATE\n",
+    "Makefile": "all:\n",
+    "my notes.md": "hi\n",
+}
+READ = call("read_file", path="tax.py", start=1, end=5)
+
+
+@pytest.fixture
+def code(write):
+    with Index(write(FILES)) as index:
+        index.update()
+        yield CodeTools(index)
+
+
+def cited(checked):
+    return [str(e.citation) for e in checked.evidence]
+
+
+@pytest.mark.parametrize(
+    ("citation", "problem"),
+    [
+        ("tax.py:4-5", None),
+        ("tax.py:1", None),
+        ("./tax.py:1", None),
+        ("nope.py:1", "no such file"),
+        ("../tax.py:1", "no such file"),
+        ("tax.py:4-99", "the file has lines 1-5"),
+        ("tax.py:5-4", "the file has lines 1-5"),
+        ("tax.py:0", "the file has lines 1-5"),
+        ("tax.py:1-6", "the file has lines 1-5"),
+        ("my notes.md:1", "not all looked at"),
+        ("Makefile:1", "not all looked at"),
+    ],
+)
+def test_F005_AC1_only_lines_that_exist_and_were_shown_count(code, citation, problem):
+    code.run("read_file", {"path": "tax.py", "start": 1, "end": 5})
+    checked = check(f"See `{citation}`.", code)
+    if problem is None:
+        assert (len(checked.evidence), checked.problems) == (1, [])
+    else:
+        assert checked.evidence == []
+        assert problem in checked.problems[0]
+
+
+@pytest.mark.parametrize(
+    ("written", "expected"),
+    [
+        ("tax.py:1", ["tax.py:1"]),
+        ("(tax.py:4-5).", ["tax.py:4-5"]),
+        ("**tax.py:1**, [tax.py:4]", ["tax.py:1", "tax.py:4"]),
+        ("`tax.py:1, 4-5`", ["tax.py:1", "tax.py:4-5"]),
+        ("`tax.py:L4-L5`", ["tax.py:4-5"]),
+        ("`tax.py:4\u20135`", ["tax.py:4-5"]),
+    ],
+)
+def test_F005_AC1_other_ways_to_write_a_citation(code, written, expected):
+    code.run("read_file", {"path": "tax.py", "start": 1, "end": 5})
+    checked = check(f"See {written}", code)
+    assert (cited(checked), checked.problems) == (expected, [])
+
+
+def test_F005_AC2_verified_answer_is_not_sent_back(code, claude):
+    claude.then(READ).then(text("It is 1.2 (`tax.py:1`)."))
+    assert cited(answer(Agent(claude.client, code), "Rate?")) == ["tax.py:1"]
+    assert len(claude.requests) == 2
+
+
+@pytest.mark.parametrize(
+    ("first", "problem"),
+    [("See `tax.py:99`.", "tax.py:99: the file has lines 1-5"), ("It is 1.2.", "cites no code")],
+)
+def test_F005_AC2_bad_evidence_is_sent_back_once_with_the_problem(code, claude, first, problem):
+    claude.then(text(first)).then(READ).then(text("It is 1.2 (`tax.py:1`)."))
+    checked = answer(Agent(claude.client, code), "Rate?")
+    assert checked.text == "It is 1.2 (`tax.py:1`)."
+    assert (cited(checked), checked.problems) == (["tax.py:1"], [])
+    assert problem in claude.requests[1]["messages"][-1]["content"]
+
+
+def test_F005_AC2_a_second_failure_is_reported_not_retried(code, claude):
+    claude.then(text("`tax.py:99`")).then(text("`tax.py:98`"))
+    checked = answer(Agent(claude.client, code), "Rate?")
+    assert len(claude.requests) == 2
+    assert checked.problems == ["tax.py:98: the file has lines 1-5"]
+
+
+@pytest.fixture
+def ask(write, claude, monkeypatch):
+    root = write(FILES)
+    monkeypatch.setattr(cli, "connect", lambda: claude.client)
+    return lambda *flags: CliRunner().invoke(
+        cli.app, ["ask", str(root), "?", "--no-vectors", *flags]
+    )
+
+
+def test_F005_AC3_output_shows_cited_code_and_unverified_citations(ask, claude):
+    final = text("Yes: `tax.py:4-5`, again `tax.py:4-5`, and `gone.py:3`.")
+    claude.then(READ).then(final).then(final)
+    out = ask().stdout
+    assert (
+        out.count("\ntax.py:4-5\n      4  def vat(amount):\n      5      return amount * RATE\n")
+        == 1
+    )
+    assert "NOT VERIFIED:\n  gone.py:3: there is no such file" in out
+
+
+def test_F005_AC4_missing_evidence_is_marked(ask, claude):
+    claude.then(text("Trust me.")).then(text("Trust me."))
+    assert "NOT VERIFIED:\n  the answer cites no code" in ask().stdout
+
+
+def test_F005_AC5_json_output(ask, claude):
+    claude.then(READ).then(text("`tax.py:1`"))
+    report = json.loads(ask("--json").stdout)
+    assert report == {
+        "answer": "`tax.py:1`",
+        "evidence": [{"path": "tax.py", "start": 1, "end": 1, "code": "RATE = 1.2"}],
+        "problems": [],
+        "usage": {"input_tokens": 20, "output_tokens": 10},
+    }
+
+
+@pytest.mark.parametrize("lookalike", [
+        "`localhost:8080`", "`12:30`", "at 12:30", "`a: 1`", "`api.example.com:443`",
+        "`redis/redis:7`", "http://example.com:80/a.py", "`tax.py: 1`", "C:/tax.py:x",
+    ],
+)  # fmt: skip
+def test_F005_AC6_lookalikes_are_not_citations(code, lookalike):
+    assert check(lookalike, code).problems == ["the answer cites no code"]
