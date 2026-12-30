@@ -78,16 +78,17 @@ class Agent:
         self.messages.append({"role": "user", "content": prompt})
         for round_number in range(1, self.max_rounds + 1):
             response = self._send(allow_tools=round_number < self.max_rounds)
-            self.messages.append({"role": "assistant", "content": response.content})
+            content = _to_keep(response.content)
+            self.messages.append({"role": "assistant", "content": content})
             if response.stop_reason == "end_turn":
-                answer = "".join(b.text for b in response.content if b.type == "text").strip()
+                answer = "".join(b.text for b in content if b.type == "text").strip()
                 if not answer:
                     raise AgentError("Claude returned an empty answer. Try again.")
                 return answer
             if response.stop_reason != "tool_use":
                 raise AgentError(_explain_stop(response.stop_reason))
             results: list[Any] = [
-                self._result(block) for block in response.content if block.type == "tool_use"
+                self._result(block) for block in content if block.type == "tool_use"
             ]
             if round_number == self.max_rounds - 1:
                 results.append({"type": "text", "text": LAST_ROUND})
@@ -121,6 +122,16 @@ class Agent:
             return {**result, "content": str(error), "is_error": True}
 
 
+def _to_keep(content: list[Any]) -> list[Any]:
+    """The part of a turn to send back. When another model took over halfway, the API rejects the
+    thinking and the tool calls of the first one."""
+    switches = [i for i, block in enumerate(content) if block.type == "fallback"]
+    if not switches:
+        return content
+    dropped = {"thinking", "redacted_thinking", "tool_use"}
+    return [b for i, b in enumerate(content) if i > switches[-1] or b.type not in dropped]
+
+
 def _explain_stop(reason: str | None) -> str:
     if reason == "refusal":
         return "Claude declined to answer this question."
@@ -135,6 +146,7 @@ def explain_api_error(error: Exception) -> str | None:
         return str(error)
     import anthropic
     import httpx2
+    from anthropic.lib.credentials import WorkloadIdentityError
 
     # Without credentials the SDK raises a bare TypeError when the first request is built.
     missing = isinstance(error, TypeError) and "authentication" in str(error)
@@ -146,8 +158,15 @@ def explain_api_error(error: Exception) -> str | None:
     if isinstance(error, anthropic.RateLimitError):
         return "The Claude API rate limit was reached. Wait a little and try again."
     if isinstance(error, anthropic.APIStatusError):
+        if error.status_code < 400:  # it came in the middle of an answer
+            return f"The Claude API returned an error: {error.message}"
         return f"The Claude API returned an error ({error.status_code}): {error.message}"
     # A connection that breaks in the middle of an answer isn't wrapped by the SDK.
     if isinstance(error, (anthropic.APIConnectionError, httpx2.TransportError)):
         return "The Claude API could not be reached. Check your connection."
+    if isinstance(error, (anthropic.CredentialsError, WorkloadIdentityError)):
+        return (
+            "Your Claude sign-in has expired or can't be read. Sign in again with"
+            f" `ant auth login`, or set ANTHROPIC_API_KEY. ({error})"
+        )
     return None

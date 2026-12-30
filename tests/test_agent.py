@@ -228,6 +228,48 @@ def test_F004_AC6_connection_lost_during_an_answer():
     assert "could not be reached" in explain_api_error(httpx2.ReadError("reset"))
 
 
+@pytest.mark.xdist_group("sdk")
+def test_F004_AC6_unusable_sign_in(write, monkeypatch, tmp_path):
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("HOME", "USERPROFILE", "APPDATA", "XDG_CONFIG_HOME"):
+        monkeypatch.setenv(name, str(tmp_path))
+    monkeypatch.setenv("ANTHROPIC_PROFILE", "missing")
+    result = CliRunner().invoke(cli.app, ["ask", str(write(FILES)), "Why?", "--no-vectors"])
+    assert result.exit_code == 1
+    assert "Sign in again" in result.stderr
+
+
+@pytest.mark.xdist_group("sdk")
+def test_F004_AC6_expired_sign_in():
+    from anthropic.lib.credentials import WorkloadIdentityError
+    from anthropic.lib.credentials._workload import TokenConnectionError
+
+    expired = WorkloadIdentityError("user_oauth refresh failed (HTTP 400)")
+    assert "Sign in again" in explain_api_error(expired)
+    offline = TokenConnectionError("no route", url="https://example.com")
+    assert "could not be reached" in explain_api_error(offline)
+
+
+def test_F004_AC2_calls_of_a_model_that_was_replaced_are_dropped(code, sdk_claude):
+    sdk_claude.then(
+        {"type": "thinking", "thinking": "", "signature": "s"},
+        text("Let me look."),
+        call("find_text", text="dropped"),
+        {
+            "type": "fallback",
+            "from": {"model": "claude-opus-5-6"},
+            "to": {"model": "claude-opus-4-8"},
+            "trigger": {"type": "refusal", "category": "cyber"},
+        },
+        call("find_text", text="RATE"),
+    ).then(text("Done."))
+    assert Agent(sdk_claude.client, code).ask("Why?") == "Done."
+    turn = sdk_claude.requests[1]["messages"][1]["content"]
+    assert [block["type"] for block in turn] == ["text", "fallback", "tool_use"]
+    assert len(sdk_claude.results()) == 1
+
+
 def test_commands_without_claude_never_import_the_sdk():
     code = "import sys, repointel.cli; sys.exit('anthropic' in sys.modules)"
     assert subprocess.run([sys.executable, "-c", code]).returncode == 0

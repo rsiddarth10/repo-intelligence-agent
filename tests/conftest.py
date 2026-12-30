@@ -154,11 +154,14 @@ class SdkClaude(ScriptedClaude):
             if block["type"] == "tool_use":
                 start = {**block, "id": f"call_{len(self.requests)}_{i}", "input": {}}
                 delta = {"type": "input_json_delta", "partial_json": json.dumps(block["input"])}
+            elif block["type"] != "text":  # these arrive whole
+                start, delta = block, None
             else:
                 start = {**block, "text": ""}
                 delta = {"type": "text_delta", "text": block["text"]}
             events.append({"type": "content_block_start", "index": i, "content_block": start})
-            events.append({"type": "content_block_delta", "index": i, "delta": delta})
+            if delta:
+                events.append({"type": "content_block_delta", "index": i, "delta": delta})
             events.append({"type": "content_block_stop", "index": i})
         end = {"stop_reason": stop, "stop_sequence": None}
         events.append({"type": "message_delta", "delta": end, "usage": {"output_tokens": 5}})
