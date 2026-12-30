@@ -141,6 +141,16 @@ test("F008_AC5 Claude's tools name the cost and wait for their button", async ()
   expect(sent).toEqual([]);
 });
 
+test("F008_AC5 Enter in a field does not start a run that costs money", async () => {
+  await open("Fix");
+  await user.type(screen.getByLabelText("What goes wrong?"), "Total");
+  await user.type(screen.getByLabelText("Test command (optional)"), "pytest{Enter}");
+  expect(sent).toEqual([]);
+  await user.click(screen.getByRole("button", { name: "Search" }));
+  await user.type(screen.getByLabelText("What are you looking for?"), "total{Enter}");
+  expect(sent).toHaveLength(1);
+});
+
 test("F008_AC6 a test command comes with a warning and only if typed", async () => {
   await open("Fix");
   await user.type(screen.getByLabelText("What goes wrong?"), "Total");

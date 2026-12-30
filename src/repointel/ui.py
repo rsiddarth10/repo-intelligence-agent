@@ -8,13 +8,16 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from repointel.workspace import kill_tree
+from repointel.processes import Group
+from repointel.workspace import remove_folder
 
 HOST = "127.0.0.1"
 TOKEN_HEADER = "X-Repointel-Token"
@@ -99,37 +102,57 @@ class Runs:
     program = (sys.executable, "-P", "-m", "repointel")
 
     def __init__(self) -> None:
-        self._running: set[subprocess.Popen[str]] = set()
+        self._running: dict[Group, str] = {}  # with the temporary folder of each
         self._lock = threading.Lock()
         self._closed = False
 
-    def start(self, arguments: list[str], temporary: str) -> "subprocess.Popen[str]":
-        with self._lock:
-            if self._closed:
-                raise BadRequest(STOPPED)
-            process = subprocess.Popen(
-                [*self.program, *arguments],
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, encoding="utf-8", errors="replace",
-                # Whatever a stopped command leaves behind is removed with this folder.
-                env={**os.environ, "TEMP": temporary, "TMP": temporary, "TMPDIR": temporary},
-                start_new_session=os.name != "nt",
-            )  # fmt: skip
-            self._running.add(process)
-        return process
+    def start(self, arguments: list[str]) -> Group:
+        # Whatever a stopped command leaves behind is removed with this folder.
+        temporary = tempfile.mkdtemp(prefix="repointel-ui-")
+        try:
+            listed = Path(temporary, "arguments.json")
+            listed.write_text(json.dumps(arguments), encoding="utf-8")
+            with self._lock:
+                if self._closed:
+                    raise BadRequest(STOPPED)
+                group = Group(
+                    [*self.program, "--arguments", str(listed)],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, encoding="utf-8", errors="replace",
+                    env={**os.environ, "TEMP": temporary, "TMP": temporary, "TMPDIR": temporary},
+                )  # fmt: skip
+                self._running[group] = temporary
+        except BaseException:
+            _remove(temporary)
+            raise
+        return group
 
-    def end(self, process: "subprocess.Popen[str]") -> None:
+    def end(self, group: Group) -> None:
         with self._lock:
-            self._running.discard(process)
-        if process.poll() is None:
-            kill_tree(process)
+            temporary = self._running.pop(group, None)
+        if temporary is not None:  # otherwise another thread is ending it
+            group.stop()
+            _remove(temporary)
 
     def close(self) -> None:
         with self._lock:
             self._closed = True
             running = list(self._running)
-        for process in running:
-            self.end(process)
+        for group in running:
+            self.end(group)
+
+
+def _remove(folder: str) -> None:
+    # Windows can keep files busy for a moment after their program has ended.
+    for _ in range(20):
+        try:
+            remove_folder(folder)
+        except OSError:
+            if not os.path.exists(folder):
+                return
+            time.sleep(0.25)
+        else:
+            return
 
 
 def run_command(runs: Runs, arguments: list[str]) -> Iterator[dict[str, Any] | None]:
@@ -137,55 +160,51 @@ def run_command(runs: Runs, arguments: list[str]) -> Iterator[dict[str, Any] | N
 
     Closing the iterator stops the command and everything it started.
     """
-    with tempfile.TemporaryDirectory(
-        prefix="repointel-ui-", ignore_cleanup_errors=True
-    ) as temporary:
-        process = runs.start(arguments, temporary)
-        lines: queue.Queue[str | None] = queue.Queue()
-        output: list[str] = []
+    group = runs.start(arguments)
+    process = group.process
+    lines: queue.Queue[str | None] = queue.Queue()
+    output: list[str] = []
 
-        def read_progress() -> None:
-            assert process.stderr
-            for line in process.stderr:
-                lines.put(line.rstrip("\n"))
-            lines.put(None)
+    def read_progress() -> None:
+        assert process.stderr
+        for line in process.stderr:
+            lines.put(line.rstrip("\n"))
+        lines.put(None)
 
-        def read_output() -> None:
-            assert process.stdout
-            output.append(process.stdout.read())
+    def read_output() -> None:
+        assert process.stdout
+        output.append(process.stdout.read())
 
-        readers = [
-            threading.Thread(target=read, daemon=True) for read in (read_progress, read_output)
-        ]
+    readers = [threading.Thread(target=read, daemon=True) for read in (read_progress, read_output)]
+    for reader in readers:
+        reader.start()
+    problem: list[str] = []
+    try:
+        while True:
+            try:
+                line = lines.get(timeout=HEARTBEAT)
+            except queue.Empty:
+                yield None
+                continue
+            if line is None:
+                break
+            if problem or line.startswith("Error: "):
+                problem.append(line)
+            elif line.strip():
+                yield {"step": line.strip()}
+        readers[1].join()
+        code = process.wait()
+    finally:
+        runs.end(group)
         for reader in readers:
-            reader.start()
-        problem: list[str] = []
-        try:
-            while True:
-                try:
-                    line = lines.get(timeout=HEARTBEAT)
-                except queue.Empty:
-                    yield None
-                    continue
-                if line is None:
-                    break
-                if problem or line.startswith("Error: "):
-                    problem.append(line)
-                elif line.strip():
-                    yield {"step": line.strip()}
-            readers[1].join()
-            code = process.wait()
-        finally:
-            runs.end(process)
-            for reader in readers:
-                reader.join(5)
-        try:
-            result = json.loads("".join(output))
-        except ValueError:
-            result = None
-        error = "\n".join(problem).removeprefix("Error: ").strip() or None
-        if result is None and error is None:
-            error = f"The command stopped unexpectedly (exit code {code})."
+            reader.join(5)
+    try:
+        result = json.loads("".join(output))
+    except ValueError:
+        result = None
+    error = "\n".join(problem).removeprefix("Error: ").strip() or None
+    if result is None and error is None:
+        error = f"The command stopped unexpectedly (exit code {code})."
     yield {"result": result, "error": error}
 
 
@@ -204,6 +223,10 @@ class Server(ThreadingHTTPServer):
     def url(self) -> str:
         # Browsers don't send the part after #, so the secret stays out of requests and logs.
         return f"http://{HOST}:{self.server_port}/#{self.token}"
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        if not isinstance(sys.exception(), ConnectionError):  # pages can close at any time
+            super().handle_error(request, client_address)
 
     def server_close(self) -> None:
         self.runs.close()
@@ -290,11 +313,18 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         events = run_command(self.server.runs, arguments)
         try:
-            for event in events:
+            while True:
+                try:
+                    event = next(events)
+                except StopIteration:
+                    break
+                except BadRequest as error:
+                    event = {"result": None, "error": str(error)}
+                except OSError as error:
+                    event = {"result": None, "error": f"The command could not be started: {error}"}
                 # An empty line shows whether the page is still there.
-                self.wfile.write((json.dumps(event) if event else "").encode() + b"\n")
-        except BadRequest as error:
-            self.wfile.write(json.dumps({"result": None, "error": str(error)}).encode() + b"\n")
+                line = json.dumps(event) if event else ""
+                self.wfile.write(line.encode() + b"\n")
         except OSError:
             pass  # the page was closed or Stop was pressed
         finally:

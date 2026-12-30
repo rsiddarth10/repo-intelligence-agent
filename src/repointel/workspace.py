@@ -2,7 +2,6 @@
 
 import os
 import shutil
-import signal
 import stat
 import subprocess
 import sys
@@ -10,10 +9,11 @@ import tempfile
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Self
+from typing import Self
 
 from repointel.discover import is_linked, repository_files
 from repointel.github import GitHubError, run_git
+from repointel.processes import kill_tree
 from repointel.programs import git_environment
 
 if sys.platform == "win32":
@@ -77,7 +77,7 @@ class Workspace:
                 _unlink(path)
 
         try:
-            _remove_folder(self._parent)
+            remove_folder(self._parent)
         except OSError:  # such as a file that a leftover process holds open
             shutil.rmtree(self._parent, onerror=ignore)
 
@@ -166,16 +166,6 @@ class Workspace:
         return Run(process.returncode == 0 and not timed_out, output)
 
 
-def kill_tree(process: "subprocess.Popen[Any]") -> None:
-    """Stop a command and everything it started."""
-    if sys.platform == "win32":  # spelled this way so that mypy checks each branch
-        taskkill = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "taskkill.exe"
-        subprocess.run([str(taskkill), "/F", "/T", "/PID", str(process.pid)], capture_output=True)
-    else:
-        os.killpg(process.pid, signal.SIGKILL)
-    process.wait()
-
-
 def _unlink(path: str | Path) -> None:
     try:
         os.unlink(path)
@@ -201,10 +191,10 @@ def _remove(entry: "os.DirEntry[str]") -> None:
     if _is_link(entry) or not entry.is_dir(follow_symlinks=False):
         _unlink(entry.path)
     else:
-        _remove_folder(entry.path)
+        remove_folder(entry.path)
 
 
-def _remove_folder(folder: str | Path) -> None:
+def remove_folder(folder: str | Path) -> None:
     """Remove a real folder without following the links in it."""
     os.chmod(folder, 0o700)  # tests can leave read-only folders behind
     with os.scandir(folder) as found:

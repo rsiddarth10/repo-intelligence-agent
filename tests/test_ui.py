@@ -40,6 +40,12 @@ def outcome(response):
     return [json.loads(line) for line in response.read().splitlines() if line]
 
 
+def next_step(response):
+    while not (line := response.readline().strip()):
+        pass  # nothing happened for a moment
+    return json.loads(line)["step"]
+
+
 def script(server, tmp_path, code):
     """Let the server run this instead of the real commands."""
     path = tmp_path / "program.py"
@@ -169,19 +175,80 @@ def is_running(pid):
 def test_F008_AC3_stopping_ends_everything_and_removes_temporary_files(server, tmp_path, how):
     script(server, tmp_path, SLOW)
     response = send(server, body=ASK)
-    folder, child = (json.loads(response.readline())["step"] for _ in range(2))
+    folder, child = (next_step(response) for _ in range(2))
     assert (Path(folder) / "copy.env").exists()
     assert is_running(int(child))
     if how == "page":
         response.close()
     else:
         server.runs.close()
-    deadline = time.monotonic() + 20
-    while time.monotonic() < deadline and (is_running(int(child)) or Path(folder).exists()):
-        time.sleep(0.2)
-    assert not is_running(int(child))
-    assert not Path(folder).exists()
+    wait_until_gone(int(child), Path(folder))
     assert Path(folder).parent != Path(tempfile.gettempdir())
+
+
+def wait_until_gone(pid, folder):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline and (is_running(pid) or folder.exists()):
+        time.sleep(0.2)
+    assert not is_running(pid)
+    assert not folder.exists()
+
+
+ORPHAN = """
+import pathlib, subprocess, sys, tempfile, time
+folder = tempfile.mkdtemp()
+long = "import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); print(p.pid)"
+helper = subprocess.run([sys.executable, "-c", long], cwd=folder, stdout=open(folder + "/pid", "w"))
+print(folder, file=sys.stderr, flush=True)
+print(pathlib.Path(folder, "pid").read_text(), file=sys.stderr, flush=True)
+time.sleep(60)
+"""
+
+
+def test_F008_AC3_stopping_ends_processes_whose_parent_is_gone(server, tmp_path):
+    script(server, tmp_path, ORPHAN)
+    response = send(server, body=ASK)
+    folder, pid = (next_step(response) for _ in range(2))
+    assert is_running(int(pid))
+    response.close()
+    wait_until_gone(int(pid), Path(folder))
+
+
+def test_F008_AC3_stopping_ends_the_test_command(server, tmp_path, write):
+    """It has a session of its own on Linux and macOS, so only the command can end it."""
+    command = f'"{sys.executable}" -c "import os, sys, time; open(sys.argv[1], \'w\').write(str(os.getpid())); time.sleep(60)"'
+    code = f"""
+import signal, sys
+from pathlib import Path
+from repointel.__main__ import stop
+from repointel.workspace import Workspace
+signal.signal(signal.SIGTERM, stop)
+with Workspace(Path({str(write({"a.py": "x = 1"}))!r})) as workspace:
+    print(workspace.folder, file=sys.stderr, flush=True)
+    workspace.run({command!r} + ' "' + {str(tmp_path / "pid")!r} + '"')
+"""
+    script(server, tmp_path, code)
+    response = send(server, body=ASK)
+    folder = Path(next_step(response))
+    pid = tmp_path / "pid"
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline and not (pid.exists() and pid.read_text()):
+        time.sleep(0.1)
+    assert is_running(int(pid.read_text()))
+    response.close()
+    wait_until_gone(int(pid.read_text()), folder)
+
+
+def test_F008_AC8_long_text_reaches_the_command(server, write):
+    symbol = "x" * 99_000
+    request_ = {"command": "refs", "repo": str(write({"a.py": "y = 1"})), "symbol": symbol}
+    assert symbol in outcome(send(server, body=request_))[-1]["error"]
+
+
+def test_F008_AC8_a_command_that_cant_start_is_reported(server, tmp_path):
+    server.runs.program = (str(tmp_path / "missing"),)
+    (event,) = outcome(send(server, body=ASK))
+    assert event["error"].startswith("The command could not be started: ")
 
 
 def test_F008_AC3_nothing_starts_after_the_server_stopped(server):

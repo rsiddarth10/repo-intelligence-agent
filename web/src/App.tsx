@@ -188,7 +188,13 @@ function Form(props: {
     spellCheck: Boolean(tool.long),
   };
   return (
-    <form onSubmit={props.onSubmit}>
+    <form
+      onSubmit={props.onSubmit}
+      onKeyDown={(e) => {
+        // Enter in a field would start a run that costs money.
+        if (tool.claude && e.key === "Enter" && e.target instanceof HTMLInputElement) e.preventDefault();
+      }}
+    >
       {tool.issue && (
         <fieldset className="choice">
           <legend>Bug report</legend>
@@ -314,7 +320,7 @@ function Progress({ steps, running }: { steps: string[]; running: boolean }) {
   return (
     <details className="progress" open={running}>
       <summary aria-live="polite">
-        {running ? (steps.at(-1) ?? "Starting") : `${steps.length} steps`}
+        {running ? (steps.at(-1) ?? "Starting") : `${steps.length} ${steps.length === 1 ? "step" : "steps"}`}
       </summary>
       <ol>
         {steps.map((step, i) => (
